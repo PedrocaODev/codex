@@ -97,6 +97,10 @@ pub(super) async fn reconnect(
             let mut session = AppServerSession::new(backend_id, client, mode)
                 .with_local_codex_home(&config.codex_home)
                 .with_remote_cwd_override(remote_cwd.clone())
+                .with_client_environment(crate::capture_turn_client_environment(
+                    &config.config_layer_stack,
+                    &target,
+                ))
                 .with_thread_tool_transport(task_tools.clone());
             session.model_provider_override = model_provider_override.clone();
             stage = "loading session settings";

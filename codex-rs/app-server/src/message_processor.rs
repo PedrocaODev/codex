@@ -754,6 +754,12 @@ impl MessageProcessor {
             request_method,
             request_span,
             request_trace,
+        )
+        .with_local_client_environment(
+            crate::client_environment::is_local_client_environment_transport(
+                transport,
+                session.origin,
+            ),
         );
         self.run_request_with_context(request_context.clone(), async {
             self.handle_client_request(
@@ -789,6 +795,9 @@ impl MessageProcessor {
             request.method_name(),
             request_span,
             /*parent_trace*/ None,
+        )
+        .with_local_client_environment(
+            session.origin == crate::transport::ConnectionOrigin::InProcess,
         );
         request_context.cancellation = cancellation;
         tracing::trace!(
@@ -1895,6 +1904,7 @@ impl MessageProcessor {
                         params,
                         app_server_client_name.clone(),
                         client_version.clone(),
+                        request_context.allows_local_client_environment(),
                     )
                     .await
             }

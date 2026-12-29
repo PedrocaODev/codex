@@ -74,6 +74,7 @@ pub(crate) struct RequestContext {
     pub(crate) cancellation: tokio_util::sync::CancellationToken,
     cancellation_scope: RequestCancellationScope,
     is_process_request: bool,
+    allow_local_client_environment: bool,
     span: Span,
     parent_trace: Option<W3cTraceContext>,
     _diagnostics_guard: Arc<GaugeGuard>,
@@ -112,10 +113,20 @@ impl RequestContext {
                 "thread/search/stream" => RequestCancellationScope::ThreadSearchStream,
                 _ => RequestCancellationScope::Unavailable,
             },
+            allow_local_client_environment: false,
             span,
             parent_trace,
             _diagnostics_guard: Arc::new(IN_FLIGHT_REQUESTS.track()),
         }
+    }
+
+    pub(crate) fn with_local_client_environment(mut self, allowed: bool) -> Self {
+        self.allow_local_client_environment = allowed;
+        self
+    }
+
+    pub(crate) fn allows_local_client_environment(&self) -> bool {
+        self.allow_local_client_environment
     }
 
     pub(crate) fn request_trace(&self) -> Option<W3cTraceContext> {

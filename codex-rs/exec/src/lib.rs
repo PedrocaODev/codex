@@ -942,6 +942,18 @@ pub async fn run_main(mut cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Re
     .await
 }
 
+fn capture_exec_client_environment(
+    layers: &codex_config::ConfigLayerStack,
+) -> Option<codex_app_server_protocol::TurnClientEnvironment> {
+    let patterns = codex_config::forward_client_env_patterns(layers);
+    codex_config::capture_process_client_environment(&patterns).map(|captured| {
+        codex_app_server_protocol::TurnClientEnvironment {
+            patterns: captured.patterns,
+            values: captured.values,
+        }
+    })
+}
+
 #[allow(clippy::print_stderr)]
 async fn load_bootstrap_config_or_exit(
     codex_home: &Path,
@@ -1523,6 +1535,9 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
                         collaboration_mode: None,
                         multi_agent_mode: None,
                         cyber_access_program,
+                        client_environment: capture_exec_client_environment(
+                            &config.config_layer_stack,
+                        ),
                     },
                 },
                 "turn/start",

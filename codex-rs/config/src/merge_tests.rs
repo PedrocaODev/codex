@@ -756,3 +756,26 @@ fn sparse_overlay_preserves_unvisited_base_aliases() {
         ),
     );
 }
+
+#[test]
+fn merge_toml_values_empty_forward_client_env_disables_lower_layer() {
+    let mut base = parse_toml(
+        r#"
+[shell_environment_policy]
+forward_client_env = ["HERDR_*"]
+"#,
+    );
+    let overlay = parse_toml(
+        r#"
+[shell_environment_policy]
+forward_client_env = []
+"#,
+    );
+
+    merge_toml_values(&mut base, &overlay);
+
+    assert_eq!(
+        crate::forward_client_env_patterns_from_config(&base),
+        Vec::<String>::new()
+    );
+}

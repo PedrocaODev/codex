@@ -3882,6 +3882,7 @@ async fn turn_start_explicit_local_environment_updates_legacy_cwd_between_turns(
             params: TurnStartParams {
                 disabled_plugin_ids: None,
                 environments: None,
+                client_environment: None,
                 thread_id: thread.id.clone(),
                 client_user_message_id: None,
                 input: vec![V2UserInput::Text {
@@ -3938,6 +3939,7 @@ async fn turn_start_explicit_local_environment_updates_legacy_cwd_between_turns(
                     cwd: second_cwd.abs().into(),
                     runtime_workspace_roots: None,
                 }]),
+                client_environment: None,
                 thread_id: thread.id.clone(),
                 client_user_message_id: None,
                 input: vec![V2UserInput::Text {

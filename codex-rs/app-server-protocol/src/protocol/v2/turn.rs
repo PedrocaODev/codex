@@ -26,7 +26,9 @@ use codex_utils_path_uri::LegacyAppPathString;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
+use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -179,6 +181,60 @@ pub struct TurnToolOutput {
     pub retain: bool,
 }
 
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Default, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export_to = "v2/")]
+pub struct TurnClientEnvironment {
+    #[serde(default)]
+    pub patterns: Vec<String>,
+    #[serde(default)]
+    pub values: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for TurnClientEnvironment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TurnClientEnvironment")
+            .field("patterns_count", &self.patterns.len())
+            .field("values_count", &self.values.len())
+            .finish()
+    }
+}
+
+impl TurnClientEnvironment {
+    pub fn is_empty(&self) -> bool {
+        self.patterns.is_empty()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        for pattern in &self.patterns {
+            if pattern.trim().is_empty() || pattern.contains('=') || pattern.contains('\0') {
+                return Err(
+                    "clientEnvironment.patterns contains an invalid environment pattern"
+                        .to_string(),
+                );
+            }
+        }
+        if self.patterns.is_empty() && !self.values.is_empty() {
+            return Err(
+                "`clientEnvironment.values` requires at least one pattern in `clientEnvironment.patterns`"
+                    .to_string(),
+            );
+        }
+        for (key, value) in &self.values {
+            if key.is_empty() || key.contains('=') || key.contains('\0') {
+                return Err(
+                    "clientEnvironment.values contains an invalid environment variable name"
+                        .to_string(),
+                );
+            }
+            if value.contains('\0') {
+                return Err("clientEnvironment.values contains a value with a NUL byte".to_string());
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(
     Serialize, Deserialize, Debug, Default, Clone, PartialEq, JsonSchema, TS, ExperimentalApi,
 )]
@@ -323,6 +379,15 @@ pub struct TurnStartParams {
     #[experimental("turn/start.cyberAccessProgram")]
     #[ts(optional = nullable)]
     pub cyber_access_program: Option<CyberAccessProgram>,
+
+    /// EXPERIMENTAL - Launch-time environment snapshot forwarded by a local CLI
+    /// client for this turn's shell tools. Accepted only on local transports;
+    /// rejected on remote WebSocket and Remote Control connections. Never
+    /// persisted to thread history, logs, or telemetry.
+    #[experimental("turn/start.clientEnvironment")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub client_environment: Option<TurnClientEnvironment>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]

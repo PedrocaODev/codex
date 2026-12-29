@@ -993,3 +993,36 @@ fn otel_headers_helpers_cannot_come_from_repository_config() {
     assert_eq!(ignored, ["otel"]);
     assert!(config.get("otel").is_none());
 }
+
+#[test]
+fn project_config_always_strips_forward_client_env() {
+    for broker_state in [
+        CredentialBrokerProjectState::Unconfigured,
+        CredentialBrokerProjectState::Disabled,
+        CredentialBrokerProjectState::Enabled,
+    ] {
+        let mut config: TomlValue = toml::from_str(
+            r#"
+[shell_environment_policy]
+forward_client_env = ["HERDR_*", "SECRET_*"]
+inherit = "core"
+"#,
+        )
+        .expect("valid project config");
+        let ignored = sanitize_project_config(&mut config, broker_state, &[]);
+        assert_eq!(
+            ignored,
+            vec!["shell_environment_policy.forward_client_env".to_string()]
+        );
+        assert_eq!(
+            config,
+            toml::from_str::<TomlValue>(
+                r#"
+[shell_environment_policy]
+inherit = "core"
+"#,
+            )
+            .expect("valid expected config")
+        );
+    }
+}

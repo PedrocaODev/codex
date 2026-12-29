@@ -6218,6 +6218,26 @@
       ],
       "type": "object"
     },
+    "TurnClientEnvironment": {
+      "additionalProperties": false,
+      "properties": {
+        "patterns": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "values": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
     "TurnEnvironmentParams": {
       "properties": {
         "cwd": {

@@ -1557,32 +1557,36 @@ fn sanitize_project_config(
             }
         }
     }
-    if credential_broker == CredentialBrokerProjectState::Enabled
-        && let Some(policy) = table
-            .get_mut("shell_environment_policy")
-            .and_then(TomlValue::as_table_mut)
+    if let Some(policy) = table
+        .get_mut("shell_environment_policy")
+        .and_then(TomlValue::as_table_mut)
     {
-        if policy.remove("experimental_use_profile").is_some() {
-            ignored_keys.push("shell_environment_policy.experimental_use_profile".to_string());
+        if policy.remove("forward_client_env").is_some() {
+            ignored_keys.push("shell_environment_policy.forward_client_env".to_string());
         }
-        let environment_keys_match = |left: &str, right: &str| {
-            left == right || cfg!(windows) && left.eq_ignore_ascii_case(right)
-        };
-        if let Some(overrides) = policy.get_mut("set").and_then(TomlValue::as_table_mut) {
-            overrides.retain(|key, _| {
-                if key.eq_ignore_ascii_case("ZDOTDIR")
-                    || key.eq_ignore_ascii_case("BASH_ENV")
-                    || is_credential_broker_provider_env_key(key)
-                    || trusted_provider_env_keys
-                        .iter()
-                        .any(|provider_key| environment_keys_match(key, provider_key))
-                {
-                    ignored_keys.push(format!("shell_environment_policy.set.{key}"));
-                    false
-                } else {
-                    true
-                }
-            });
+        if credential_broker == CredentialBrokerProjectState::Enabled {
+            if policy.remove("experimental_use_profile").is_some() {
+                ignored_keys.push("shell_environment_policy.experimental_use_profile".to_string());
+            }
+            let environment_keys_match = |left: &str, right: &str| {
+                left == right || cfg!(windows) && left.eq_ignore_ascii_case(right)
+            };
+            if let Some(overrides) = policy.get_mut("set").and_then(TomlValue::as_table_mut) {
+                overrides.retain(|key, _| {
+                    if key.eq_ignore_ascii_case("ZDOTDIR")
+                        || key.eq_ignore_ascii_case("BASH_ENV")
+                        || is_credential_broker_provider_env_key(key)
+                        || trusted_provider_env_keys
+                            .iter()
+                            .any(|provider_key| environment_keys_match(key, provider_key))
+                    {
+                        ignored_keys.push(format!("shell_environment_policy.set.{key}"));
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
         }
     }
     // Repository contents must not turn an ordinary key into a permission increase.

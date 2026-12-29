@@ -1805,6 +1805,103 @@ async fn theme_warning_uses_final_config() -> std::io::Result<()> {
     Ok(())
 }
 
+#[test]
+fn app_server_target_allows_client_environment_only_on_local_transports() -> std::io::Result<()> {
+    let socket_path = AbsolutePathBuf::relative_to_current_dir("codex.sock")?;
+    let unix_endpoint = RemoteAppServerEndpoint::UnixSocket { socket_path };
+    let ws_endpoint = RemoteAppServerEndpoint::WebSocket {
+        websocket_url: "ws://127.0.0.1:4500/".to_string(),
+        auth_token: None,
+    };
+
+    assert!(AppServerTarget::Embedded.allows_client_environment());
+    assert!(
+        AppServerTarget::LocalDaemon {
+            endpoint: unix_endpoint.clone(),
+            allow_embedded_fallback: true,
+        }
+        .allows_client_environment()
+    );
+    assert!(
+        AppServerTarget::Remote {
+            endpoint: unix_endpoint,
+        }
+        .allows_client_environment()
+    );
+    assert!(
+        !AppServerTarget::Remote {
+            endpoint: ws_endpoint,
+        }
+        .allows_client_environment()
+    );
+    assert!(!AppServerTarget::Cloud.allows_client_environment());
+    Ok(())
+}
+
+#[tokio::test]
+async fn capture_turn_client_environment_from_vars_respects_target_and_patterns()
+-> std::io::Result<()> {
+    let temp_dir = TempDir::new()?;
+    std::fs::write(
+        temp_dir.path().join("config.toml"),
+        "[shell_environment_policy]\nforward_client_env = [\"FOO_*\", \"BAR\"]\n",
+    )?;
+    let config = build_config(&temp_dir).await?;
+    let socket_path = AbsolutePathBuf::relative_to_current_dir("codex.sock")?;
+    let unix_target = AppServerTarget::Remote {
+        endpoint: RemoteAppServerEndpoint::UnixSocket { socket_path },
+    };
+    let ws_target = AppServerTarget::Remote {
+        endpoint: RemoteAppServerEndpoint::WebSocket {
+            websocket_url: "ws://127.0.0.1:4500/".to_string(),
+            auth_token: None,
+        },
+    };
+    let vars = [
+        ("FOO_ONE".to_string(), "1".to_string()),
+        ("BAR".to_string(), "2".to_string()),
+        ("OTHER".to_string(), "3".to_string()),
+    ];
+
+    let captured = capture_turn_client_environment_from_vars(
+        &config.config_layer_stack,
+        &unix_target,
+        vars.clone(),
+    )
+    .expect("unix target should capture matching client env");
+    assert_eq!(
+        captured.patterns,
+        vec!["FOO_*".to_string(), "BAR".to_string()]
+    );
+    assert_eq!(
+        captured.values,
+        [
+            ("BAR".to_string(), "2".to_string()),
+            ("FOO_ONE".to_string(), "1".to_string()),
+        ]
+        .into_iter()
+        .collect()
+    );
+
+    assert_eq!(
+        capture_turn_client_environment_from_vars(
+            &config.config_layer_stack,
+            &ws_target,
+            vars.clone(),
+        ),
+        None
+    );
+    assert_eq!(
+        capture_turn_client_environment_from_vars(
+            &config.config_layer_stack,
+            &AppServerTarget::Cloud,
+            vars,
+        ),
+        None
+    );
+    Ok(())
+}
+
 #[path = "daemon_startup_tests.rs"]
 mod daemon_startup_tests;
 #[path = "test_backend.rs"]

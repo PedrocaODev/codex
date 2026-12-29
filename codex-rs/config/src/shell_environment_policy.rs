@@ -35,6 +35,12 @@ pub struct ShellEnvironmentPolicyToml {
     pub filters: Option<BTreeMap<String, ShellEnvironmentPolicyFilter>>,
 
     pub experimental_use_profile: Option<bool>,
+
+    /// Case-insensitive exact names and `*`/`?` glob patterns of client
+    /// environment variables to forward when connecting to a remote/daemon
+    /// session. Empty or omitted disables forwarding. Orthogonal to `filters`,
+    /// `exclude`, and `include_only`.
+    pub forward_client_env: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -46,6 +52,7 @@ struct ShellEnvironmentPolicyTomlRaw {
     include_only: Option<Vec<String>>,
     filters: Option<BTreeMap<String, ShellEnvironmentPolicyFilter>>,
     experimental_use_profile: Option<bool>,
+    forward_client_env: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -102,6 +109,7 @@ impl<'de> Deserialize<'de> for ShellEnvironmentPolicyToml {
             include_only,
             filters,
             experimental_use_profile,
+            forward_client_env,
         } = ShellEnvironmentPolicyTomlRaw::deserialize(deserializer)?;
         if filters.is_some() && (exclude.is_some() || include_only.is_some()) {
             return Err(serde::de::Error::custom(
@@ -118,6 +126,15 @@ impl<'de> Deserialize<'de> for ShellEnvironmentPolicyToml {
                 }
             }
         }
+        if let Some(forward_client_env) = forward_client_env.as_ref() {
+            for pattern in forward_client_env {
+                if !is_valid_forward_client_env_pattern(pattern) {
+                    return Err(serde::de::Error::custom(
+                        "invalid `forward_client_env` pattern: patterns must be non-empty and cannot contain `=` or NUL",
+                    ));
+                }
+            }
+        }
         Ok(Self {
             inherit,
             ignore_default_excludes,
@@ -126,6 +143,7 @@ impl<'de> Deserialize<'de> for ShellEnvironmentPolicyToml {
             include_only,
             filters,
             experimental_use_profile,
+            forward_client_env,
         })
     }
 }
@@ -166,6 +184,117 @@ impl From<ShellEnvironmentPolicyToml> for ShellEnvironmentPolicy {
             use_profile: toml.experimental_use_profile.unwrap_or(false),
         }
     }
+}
+
+/// Snapshot of client environment variables captured according to
+/// `shell_environment_policy.forward_client_env`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CapturedClientEnvironment {
+    pub patterns: Vec<String>,
+    pub values: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for CapturedClientEnvironment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CapturedClientEnvironment")
+            .field("patterns_count", &self.patterns.len())
+            .field("values_count", &self.values.len())
+            .finish()
+    }
+}
+
+fn is_valid_forward_client_env_pattern(pattern: &str) -> bool {
+    !pattern.trim().is_empty() && !pattern.contains('=') && !pattern.contains('\0')
+}
+
+pub fn forward_client_env_patterns_from_config(config: &TomlValue) -> Vec<String> {
+    let Some(patterns) = config
+        .get("shell_environment_policy")
+        .and_then(TomlValue::as_table)
+        .and_then(|policy| policy.get("forward_client_env"))
+        .and_then(TomlValue::as_array)
+    else {
+        return Vec::new();
+    };
+    patterns
+        .iter()
+        .filter_map(TomlValue::as_str)
+        .filter(|pattern| is_valid_forward_client_env_pattern(pattern))
+        .map(ToString::to_string)
+        .collect()
+}
+
+pub fn forward_client_env_patterns(layers: &crate::ConfigLayerStack) -> Vec<String> {
+    forward_client_env_patterns_from_config(&layers.effective_config())
+}
+
+pub fn capture_client_environment<I>(
+    patterns: &[String],
+    vars: I,
+) -> Option<CapturedClientEnvironment>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    let patterns: Vec<String> = patterns
+        .iter()
+        .filter(|pattern| is_valid_forward_client_env_pattern(pattern))
+        .cloned()
+        .collect();
+    if patterns.is_empty() {
+        return None;
+    }
+
+    let compiled_patterns: Vec<EnvironmentVariablePattern> = patterns
+        .iter()
+        .map(|pattern| EnvironmentVariablePattern::new_case_insensitive(pattern))
+        .collect();
+
+    let mut values = BTreeMap::new();
+    for (name, value) in vars {
+        if name.is_empty()
+            || name.contains('=')
+            || name.contains('\0')
+            || value.contains('\0')
+            || codex_protocol::shell_environment::is_non_inheritable_env_var(&name)
+        {
+            continue;
+        }
+        if compiled_patterns
+            .iter()
+            .any(|pattern| pattern.matches(&name))
+        {
+            values.insert(name, value);
+        }
+    }
+
+    Some(CapturedClientEnvironment { patterns, values })
+}
+
+pub fn capture_client_environment_os<I>(
+    patterns: &[String],
+    vars: I,
+) -> Option<CapturedClientEnvironment>
+where
+    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+{
+    if patterns.is_empty() {
+        return None;
+    }
+    capture_client_environment(
+        patterns,
+        vars.into_iter().filter_map(|(name, value)| {
+            Some((name.into_string().ok()?, value.into_string().ok()?))
+        }),
+    )
+}
+
+pub fn capture_process_client_environment(
+    patterns: &[String],
+) -> Option<CapturedClientEnvironment> {
+    if patterns.is_empty() {
+        return None;
+    }
+    capture_client_environment_os(patterns, std::env::vars_os())
 }
 
 #[cfg(test)]

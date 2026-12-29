@@ -133,6 +133,7 @@ async fn cloud_exec_only_replaces_output_after_recovering_the_completed_turn() -
                 Some("chosen".into()),
                 /*effort*/ None,
                 Some(EnvironmentSelection::Saved("asenvcfg_test".into())),
+                /*client_environment*/ None,
             )
         );
         let output = std::fs::read_to_string(&path)?;
@@ -153,5 +154,109 @@ async fn cloud_exec_only_replaces_output_after_recovering_the_completed_turn() -
             assert_eq!(output, "previous output");
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cloud_turn_never_receives_client_environment() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("last-message");
+    let input = vec![codex_app_server_protocol::UserInput::Text {
+        text: "Say hello".into(),
+        text_elements: Vec::new(),
+    }];
+    let turn = PreparedTurn {
+        session_id: Some("thread".into()),
+        input: input.clone(),
+        processor: Box::new(EventProcessorWithJsonOutput::new(Some(path.clone()))),
+        bound_output: Some(codex_exec_server::BoundOutput::open(&path)?),
+    };
+    let (client, mut commands, _events) = CloudClient::channel(/*capacity*/ 1);
+    let worker = async {
+        let resume = commands.recv().await.unwrap();
+        let CloudOperation::Request(request) = resume.operation else {
+            panic!("expected resume request");
+        };
+        assert!(matches!(*request, ClientRequest::ThreadResume { .. }));
+        resume
+            .response
+            .send(Ok(Ok(json!({
+                "thread": {
+                    "id": "thread", "sessionId": "thread", "preview": "", "ephemeral": false,
+                    "modelProvider": "openai", "createdAt": 0, "updatedAt": 0, "historyMode": "paginated",
+                    "status": {"type": "idle"}, "cwd": "/workspace", "cliVersion": "",
+                    "source": "cli", "turns": [],
+                },
+                "model": "chosen", "modelProvider": "openai", "cwd": "/workspace",
+                "approvalPolicy": "never", "approvalsReviewer": "user", "sandbox": {"type": "readOnly"},
+            }))))
+            .unwrap();
+
+        let command = commands.recv().await.unwrap();
+        let CloudOperation::Request(request) = command.operation else {
+            panic!("expected turn/start request");
+        };
+        let ClientRequest::TurnStart { params, .. } = *request else {
+            panic!("expected turn/start");
+        };
+        assert_eq!(params.client_environment, None);
+        command
+            .response
+            .send(Ok(Err(codex_app_server_protocol::JSONRPCErrorError {
+                code: -32602,
+                message: "stop after check".into(),
+                data: None,
+            })))
+            .unwrap();
+    };
+    let leaked_env = codex_app_server_protocol::TurnClientEnvironment {
+        patterns: vec!["FOO".to_string()],
+        values: [("FOO".to_string(), "bar".to_string())]
+            .into_iter()
+            .collect(),
+    };
+    let (_, result) = tokio::join!(
+        worker,
+        run_turn(
+            AppServerClient::Cloud(client),
+            turn,
+            /*model*/ None,
+            /*effort*/ None,
+            /*environment*/ None,
+            Some(leaked_env),
+        )
+    );
+    assert!(result.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn unix_socket_client_environment_captures_matching_vars_and_respects_disabled()
+-> anyhow::Result<()> {
+    let codex_home = tempfile::tempdir()?;
+    let vars = [
+        ("FOO_ONE".to_string(), "1".to_string()),
+        ("OTHER".to_string(), "2".to_string()),
+    ];
+
+    assert_eq!(
+        capture_unix_socket_client_environment_from_vars(codex_home.path(), vars.clone()).await?,
+        None
+    );
+
+    std::fs::write(
+        codex_home.path().join("config.toml"),
+        "[shell_environment_policy]\nforward_client_env = [\"FOO_*\"]\n",
+    )?;
+    let captured = capture_unix_socket_client_environment_from_vars(codex_home.path(), vars)
+        .await?
+        .expect("unix socket helper should capture matching env vars");
+    assert_eq!(captured.patterns, vec!["FOO_*".to_string()]);
+    assert_eq!(
+        captured.values,
+        [("FOO_ONE".to_string(), "1".to_string())]
+            .into_iter()
+            .collect()
+    );
     Ok(())
 }

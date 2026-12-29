@@ -503,6 +503,7 @@ pub(crate) struct AppServerSession {
     task_tool_capabilities_dir: Option<AbsolutePathBuf>,
     pub(crate) task_search: crate::task_mentions::TaskSearch,
     remote_cwd_override: Option<PathBuf>,
+    client_environment: Option<codex_app_server_protocol::TurnClientEnvironment>,
     thread_params_mode: ThreadParamsMode,
     /// Explicit CLI provider selection, distinct from resolved configuration defaults.
     pub(crate) model_provider_override: Option<String>,
@@ -819,6 +820,7 @@ impl AppServerSession {
             task_tool_capabilities_dir: None,
             task_search: crate::task_mentions::TaskSearch::default(),
             remote_cwd_override: None,
+            client_environment: None,
             thread_params_mode,
             model_provider_override: None,
             history_support: ThreadHistorySupport::Paginated,
@@ -916,6 +918,7 @@ impl AppServerSession {
         view.background_resumes = Arc::clone(&self.background_resumes);
         view.folder_reads = self.folder_reads.clone();
         view.remote_cwd_override = self.remote_cwd_override.clone();
+        view.client_environment = self.client_environment.clone();
         view.model_provider_override = self.model_provider_override.clone();
         view.history_support = self.history_support;
         view.thread_settings_update_supported = self.thread_settings_update_supported;
@@ -1051,6 +1054,20 @@ impl AppServerSession {
 
     pub(crate) fn remote_cwd_override(&self) -> Option<&std::path::Path> {
         self.remote_cwd_override.as_deref()
+    }
+
+    pub(crate) fn with_client_environment(
+        mut self,
+        client_environment: Option<codex_app_server_protocol::TurnClientEnvironment>,
+    ) -> Self {
+        self.client_environment = client_environment;
+        self
+    }
+
+    pub(crate) fn client_environment(
+        &self,
+    ) -> Option<&codex_app_server_protocol::TurnClientEnvironment> {
+        self.client_environment.as_ref()
     }
 
     pub(crate) fn uses_remote_workspace(&self) -> bool {
@@ -2616,6 +2633,9 @@ impl AppServerSession {
             params.collaboration_mode = collaboration_mode;
         } else if let Some(selection) = cloud_selection {
             selection.apply(&mut params);
+        }
+        if self.thread_params_mode != ThreadParamsMode::Cloud {
+            params.client_environment = self.client_environment.clone();
         }
         let request_id = self.next_request_id();
         self.request_handle
@@ -6673,5 +6693,102 @@ mod tests {
                 ..
             }) if plan == "Business Premium"
         ));
+    }
+
+    #[test]
+    fn request_view_preserves_client_environment() {
+        let (client, _commands, _events) =
+            codex_app_server_client::CloudClient::channel(/*capacity*/ 1);
+        let env = codex_app_server_protocol::TurnClientEnvironment {
+            patterns: vec!["CARGO_*".to_string()],
+            values: [("CARGO_HOME".to_string(), "/tmp/cargo".to_string())]
+                .into_iter()
+                .collect(),
+        };
+        let session = AppServerSession::new(
+            crate::backend_id::BackendId::new(),
+            AppServerClient::Cloud(client),
+            ThreadParamsMode::Embedded,
+        )
+        .with_client_environment(Some(env.clone()));
+
+        let view = session.request_view();
+        assert_eq!(view.client_environment(), Some(&env));
+    }
+
+    #[tokio::test]
+    async fn turn_start_client_environment_respects_mode_and_configuration() {
+        let env = codex_app_server_protocol::TurnClientEnvironment {
+            patterns: vec!["FOO".to_string()],
+            values: [("FOO".to_string(), "bar".to_string())]
+                .into_iter()
+                .collect(),
+        };
+        let cases = [
+            (
+                ThreadParamsMode::Embedded,
+                Some(env.clone()),
+                Some(env.clone()),
+            ),
+            (ThreadParamsMode::Embedded, None, None),
+            (ThreadParamsMode::Cloud, Some(env), None),
+        ];
+
+        for (mode, configured_env, expected_env) in cases {
+            let (client, mut commands, _events) =
+                codex_app_server_client::CloudClient::channel(/*capacity*/ 1);
+            let mut app_server = AppServerSession::new(
+                crate::backend_id::BackendId::new(),
+                AppServerClient::Cloud(client),
+                mode,
+            )
+            .with_client_environment(configured_env);
+
+            let (turn, sent_params) = tokio::join!(
+                app_server.turn_start(
+                    ThreadId::new(),
+                    "user",
+                    "msg-id".to_string(),
+                    vec![UserInput::Text {
+                        text: "hello".to_string(),
+                        text_elements: Vec::new(),
+                    }],
+                    test_path_buf("/local/workspace"),
+                    /*approval_policy*/ None,
+                    /*approvals_reviewer*/ None,
+                    TurnPermissionsOverride::Preserve,
+                    "gpt-5.1".to_string(),
+                    /*effort*/ None,
+                    /*summary*/ None,
+                    /*service_tier*/ None,
+                    /*collaboration_mode*/ None,
+                    /*output_schema*/ None,
+                    /*cyber_access_program*/ None,
+                    /*cloud_selection*/ None,
+                ),
+                async {
+                    let command = commands.recv().await.expect("turn start");
+                    let codex_app_server_client::CloudOperation::Request(request) =
+                        command.operation
+                    else {
+                        panic!("expected request");
+                    };
+                    let ClientRequest::TurnStart { params, .. } = *request else {
+                        panic!("expected turn/start request");
+                    };
+                    command
+                        .response
+                        .send(Ok(Err(JSONRPCErrorError {
+                            code: JSONRPC_INVALID_PARAMS,
+                            data: None,
+                            message: "stop after recording request".to_string(),
+                        })))
+                        .expect("turn start should wait for response");
+                    params
+                },
+            );
+            let _ = turn.expect_err("recording response should stop turn start");
+            assert_eq!(sent_params.client_environment, expected_env);
+        }
     }
 }

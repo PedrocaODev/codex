@@ -437,6 +437,51 @@ impl AppServerTarget {
             Self::Cloud => ThreadParamsMode::Cloud,
         }
     }
+
+    pub(crate) fn allows_client_environment(&self) -> bool {
+        matches!(
+            self,
+            Self::Embedded
+                | Self::LocalDaemon { .. }
+                | Self::Remote {
+                    endpoint: RemoteAppServerEndpoint::UnixSocket { .. }
+                }
+        )
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn capture_turn_client_environment_from_vars(
+    layers: &codex_config::ConfigLayerStack,
+    target: &AppServerTarget,
+    vars: impl IntoIterator<Item = (String, String)>,
+) -> Option<codex_app_server_protocol::TurnClientEnvironment> {
+    if !target.allows_client_environment() {
+        return None;
+    }
+    let patterns = codex_config::forward_client_env_patterns(layers);
+    codex_config::capture_client_environment(&patterns, vars).map(|captured| {
+        codex_app_server_protocol::TurnClientEnvironment {
+            patterns: captured.patterns,
+            values: captured.values,
+        }
+    })
+}
+
+pub(crate) fn capture_turn_client_environment(
+    layers: &codex_config::ConfigLayerStack,
+    target: &AppServerTarget,
+) -> Option<codex_app_server_protocol::TurnClientEnvironment> {
+    if !target.allows_client_environment() {
+        return None;
+    }
+    let patterns = codex_config::forward_client_env_patterns(layers);
+    codex_config::capture_process_client_environment(&patterns).map(|captured| {
+        codex_app_server_protocol::TurnClientEnvironment {
+            patterns: captured.patterns,
+            values: captured.values,
+        }
+    })
 }
 
 // TODO(jif) delete after 22/11/2026.
@@ -608,7 +653,11 @@ pub(crate) async fn start_app_server_for_picker(
     .await?;
     Ok(
         AppServerSession::new(backend_id, app_server, target.thread_params_mode())
-            .with_local_codex_home(&config.codex_home),
+            .with_local_codex_home(&config.codex_home)
+            .with_client_environment(capture_turn_client_environment(
+                &config.config_layer_stack,
+                &target,
+            )),
     )
 }
 
@@ -1413,6 +1462,10 @@ async fn run_ratatui_app(
                 app_server_target.thread_params_mode(),
             )
             .with_local_codex_home(&initial_config.codex_home)
+            .with_client_environment(capture_turn_client_environment(
+                &initial_config.config_layer_stack,
+                &app_server_target,
+            ))
         }
         Ok(Err(err)) => {
             clear_inline_loading(&mut tui, &cli);
@@ -1606,7 +1659,11 @@ async fn run_ratatui_app(
             let mut server =
                 AppServerSession::new(backend_id, client, app_server_target.thread_params_mode())
                     .with_local_codex_home(&selected.codex_home)
-                    .with_remote_cwd_override(remote_cwd_override.clone());
+                    .with_remote_cwd_override(remote_cwd_override.clone())
+                    .with_client_environment(capture_turn_client_environment(
+                        &selected.config_layer_stack,
+                        &app_server_target,
+                    ));
             if let Err(err) = boxed_future!(onboarding::authenticate_gateway(
                 &mut tui,
                 &mut server,
@@ -2050,6 +2107,10 @@ async fn run_ratatui_app(
                 )
                 .with_local_codex_home(&config.codex_home)
                 .with_remote_cwd_override(remote_cwd_override.clone())
+                .with_client_environment(capture_turn_client_environment(
+                    &config.config_layer_stack,
+                    &app_server_target,
+                ))
             }
             Ok(Err(err)) => {
                 terminal_restore_guard.restore_silently();
@@ -2166,7 +2227,11 @@ async fn run_ratatui_app(
                     client,
                     app_server_target.thread_params_mode(),
                 )
-                .with_local_codex_home(&config.codex_home);
+                .with_local_codex_home(&config.codex_home)
+                .with_client_environment(capture_turn_client_environment(
+                    &config.config_layer_stack,
+                    &app_server_target,
+                ));
             }
             #[cfg(target_os = "windows")]
             {

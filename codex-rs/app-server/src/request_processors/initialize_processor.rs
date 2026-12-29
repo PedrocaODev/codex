@@ -228,13 +228,36 @@ impl InitializeRequestProcessor {
         Ok(())
     }
 
+    pub(crate) fn redact_client_request_for_analytics(
+        request: &ClientRequest,
+    ) -> std::borrow::Cow<'_, ClientRequest> {
+        if let ClientRequest::TurnStart {
+            request_id: req_id,
+            params,
+        } = request
+            && params.client_environment.is_some()
+        {
+            let mut redacted_params = params.clone();
+            redacted_params.client_environment = None;
+            return std::borrow::Cow::Owned(ClientRequest::TurnStart {
+                request_id: req_id.clone(),
+                params: redacted_params,
+            });
+        }
+        std::borrow::Cow::Borrowed(request)
+    }
+
     pub(crate) fn track_initialized_request(
         &self,
         connection_id: ConnectionId,
         request_id: RequestId,
         request: &ClientRequest,
     ) {
-        self.analytics_events_client
-            .track_request(connection_id.0, request_id, request);
+        let redacted_request = Self::redact_client_request_for_analytics(request);
+        self.analytics_events_client.track_request(
+            connection_id.0,
+            request_id,
+            redacted_request.as_ref(),
+        );
     }
 }

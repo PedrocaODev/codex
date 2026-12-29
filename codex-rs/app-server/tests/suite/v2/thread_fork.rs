@@ -688,6 +688,7 @@ async fn paginated_thread_fork_previews_only_retained_prompts(
         mcp.start_turn_and_wait_for_completion(TurnStartParams {
             thread_id: thread.id.clone(),
             disabled_plugin_ids: None,
+            client_environment: None,
             client_user_message_id: None,
             input: Vec::new(),
             turn_trigger: None,

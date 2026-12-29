@@ -134,6 +134,9 @@ impl App {
             )])),
             ..Default::default()
         };
+        if app_server.thread_params_mode() != crate::app_server_session::ThreadParamsMode::Cloud {
+            params.client_environment = app_server.client_environment().cloned();
+        }
         if app_server.thread_params_mode().settings_owner() == ThreadSettingsOwner::Client {
             let config = self.chat_widget.config_ref();
             let explicit_profile =

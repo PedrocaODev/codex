@@ -69,6 +69,12 @@ pub(super) async fn run(cli: Cli, endpoint: RemoteAppServerEndpoint) -> anyhow::
         cli.last_message_file,
         cli.json,
     )?;
+    let client_environment = if matches!(&endpoint, RemoteAppServerEndpoint::UnixSocket { .. }) {
+        let codex_home = find_codex_home()?;
+        capture_unix_socket_client_environment(&codex_home).await?
+    } else {
+        None
+    };
     let client = AppServerClient::Remote(
         RemoteAppServerClient::connect(RemoteAppServerConnectArgs {
             required_human_approval: false,
@@ -82,7 +88,62 @@ pub(super) async fn run(cli: Cli, endpoint: RemoteAppServerEndpoint) -> anyhow::
         })
         .await?,
     );
-    run_turn(client, turn, model, effort, /*environment*/ None).await
+    run_turn(
+        client,
+        turn,
+        model,
+        effort,
+        /*environment*/ None,
+        client_environment,
+    )
+    .await
+}
+
+async fn capture_unix_socket_client_environment(
+    codex_home: &Path,
+) -> anyhow::Result<Option<codex_app_server_protocol::TurnClientEnvironment>> {
+    let loaded = load_config_toml_with_layer_stack(
+        codex_home,
+        /*cwd*/ None,
+        Vec::new(),
+        ConfigLoadOptions::default(),
+    )
+    .await?;
+    let patterns = codex_config::forward_client_env_patterns(&loaded.config_layer_stack);
+    Ok(
+        codex_config::capture_process_client_environment(&patterns).map(|captured| {
+            codex_app_server_protocol::TurnClientEnvironment {
+                patterns: captured.patterns,
+                values: captured.values,
+            }
+        }),
+    )
+}
+
+#[cfg(test)]
+async fn capture_unix_socket_client_environment_from_vars<I>(
+    codex_home: &Path,
+    vars: I,
+) -> anyhow::Result<Option<codex_app_server_protocol::TurnClientEnvironment>>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    let loaded = load_config_toml_with_layer_stack(
+        codex_home,
+        /*cwd*/ None,
+        Vec::new(),
+        ConfigLoadOptions::default(),
+    )
+    .await?;
+    let patterns = codex_config::forward_client_env_patterns(&loaded.config_layer_stack);
+    Ok(
+        codex_config::capture_client_environment(&patterns, vars).map(|captured| {
+            codex_app_server_protocol::TurnClientEnvironment {
+                patterns: captured.patterns,
+                values: captured.values,
+            }
+        }),
+    )
 }
 
 pub(super) fn validate_cloud(cli: &Cli) -> anyhow::Result<()> {
@@ -145,7 +206,15 @@ pub(super) async fn run_cloud(
         }
         None => None,
     };
-    run_turn(client, turn, model, effort, environment).await
+    run_turn(
+        client,
+        turn,
+        model,
+        effort,
+        environment,
+        /*client_environment*/ None,
+    )
+    .await
 }
 
 pub(super) struct PreparedTurn {
@@ -236,6 +305,7 @@ async fn run_turn(
     model: Option<String>,
     effort: Option<codex_protocol::openai_models::ReasoningEffort>,
     environment: Option<EnvironmentSelection>,
+    client_environment: Option<codex_app_server_protocol::TurnClientEnvironment>,
 ) -> anyhow::Result<()> {
     let PreparedTurn {
         session_id,
@@ -318,6 +388,7 @@ async fn run_turn(
                 // apply to the submitted turn, including on resume.
                 model: if is_cloud { None } else { model },
                 effort,
+                client_environment: if is_cloud { None } else { client_environment },
                 ..Default::default()
             },
         })

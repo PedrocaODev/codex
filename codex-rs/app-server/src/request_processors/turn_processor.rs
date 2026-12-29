@@ -202,17 +202,23 @@ impl TurnRequestProcessor {
     pub(crate) async fn turn_start(
         &self,
         request_id: ConnectionRequestId,
-        params: TurnStartParams,
+        mut params: TurnStartParams,
         app_server_client_name: Option<String>,
         app_server_client_version: Option<String>,
+        allow_local_client_environment: bool,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
         validate_user_input_image_urls(&params.input)?;
-        self.turn_start_inner(
+        let _validated_client_environment =
+            crate::client_environment::validate_turn_client_environment_ingress(
+                params.client_environment.take(),
+                allow_local_client_environment,
+            )?;
+        Box::pin(self.turn_start_inner(
             request_id,
             params,
             app_server_client_name,
             app_server_client_version,
-        )
+        ))
         .await
         .map(|response| Some(response.into()))
     }
