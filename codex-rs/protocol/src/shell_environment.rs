@@ -1,7 +1,11 @@
 use crate::config_types::EnvironmentVariablePattern;
 use crate::config_types::ShellEnvironmentPolicy;
 use crate::config_types::ShellEnvironmentPolicyInherit;
+use std::collections::BTreeMap;
 use std::collections::HashMap;
+#[cfg(windows)]
+use std::collections::HashSet;
+use std::fmt;
 
 pub const CODEX_SESSION_ID_ENV_VAR: &str = "CODEX_SESSION_ID";
 pub const CODEX_THREAD_ID_ENV_VAR: &str = "CODEX_THREAD_ID";
@@ -71,13 +75,103 @@ pub fn scrub_non_inheritable_env_vars(command: &mut std::process::Command) {
     }
 }
 
+/// Client-side launch environment variables captured for selected patterns.
+#[derive(Clone, Default, PartialEq)]
+pub struct ClientLaunchEnvironment {
+    selected_patterns: Vec<EnvironmentVariablePattern>,
+    values: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for ClientLaunchEnvironment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientLaunchEnvironment")
+            .field("selected_patterns", &self.selected_patterns.len())
+            .field("values", &self.values.len())
+            .finish()
+    }
+}
+
+impl ClientLaunchEnvironment {
+    pub fn new<I>(selected_patterns: Vec<EnvironmentVariablePattern>, values: I) -> Self
+    where
+        I: IntoIterator<Item = (String, String)>,
+    {
+        if selected_patterns.is_empty() {
+            return Self::default();
+        }
+
+        let mut filtered = BTreeMap::new();
+        #[cfg(windows)]
+        let mut seen_lower: HashMap<String, String> = HashMap::new();
+        for (key, value) in values {
+            if !is_valid_env_entry(&key, &value)
+                || !matches_any(&key, &selected_patterns)
+                || is_non_inheritable_env_var(&key)
+            {
+                continue;
+            }
+            #[cfg(windows)]
+            if let Some(previous) = seen_lower.insert(key.to_ascii_lowercase(), key.clone()) {
+                filtered.remove(&previous);
+            }
+            filtered.insert(key, value);
+        }
+
+        Self {
+            selected_patterns,
+            values: filtered,
+        }
+    }
+
+    pub fn from_pattern_strings<P, S, I>(selected_patterns: P, values: I) -> Self
+    where
+        P: IntoIterator<Item = S>,
+        S: AsRef<str>,
+        I: IntoIterator<Item = (String, String)>,
+    {
+        let patterns = selected_patterns
+            .into_iter()
+            .map(|pattern| EnvironmentVariablePattern::new_case_insensitive(pattern.as_ref()))
+            .collect();
+        Self::new(patterns, values)
+    }
+
+    pub fn is_empty_selection(&self) -> bool {
+        self.selected_patterns.is_empty()
+    }
+
+    pub fn values(&self) -> &BTreeMap<String, String> {
+        &self.values
+    }
+
+    fn matches_selected(&self, name: &str) -> bool {
+        matches_any(name, &self.selected_patterns)
+    }
+}
+
+fn matches_any(name: &str, patterns: &[EnvironmentVariablePattern]) -> bool {
+    patterns.iter().any(|pattern| pattern.matches(name))
+}
+
+fn is_valid_env_entry(name: &str, value: &str) -> bool {
+    !name.is_empty() && !name.contains('=') && !name.contains('\0') && !value.contains('\0')
+}
+
 /// Construct a shell environment from the supplied process environment and
 /// shell-environment policy.
 pub fn create_env(
     policy: &ShellEnvironmentPolicy,
     thread_id: Option<&str>,
 ) -> HashMap<String, String> {
-    create_env_from_vars(std::env::vars(), policy, thread_id)
+    create_env_with_client_env(policy, thread_id, /*client_env*/ None)
+}
+
+pub fn create_env_with_client_env(
+    policy: &ShellEnvironmentPolicy,
+    thread_id: Option<&str>,
+    client_env: Option<&ClientLaunchEnvironment>,
+) -> HashMap<String, String> {
+    create_env_from_vars_with_client_env(std::env::vars(), policy, thread_id, client_env)
 }
 
 pub fn create_env_from_vars<I>(
@@ -88,7 +182,19 @@ pub fn create_env_from_vars<I>(
 where
     I: IntoIterator<Item = (String, String)>,
 {
-    let mut env_map = populate_env(vars, policy, thread_id);
+    create_env_from_vars_with_client_env(vars, policy, thread_id, /*client_env*/ None)
+}
+
+pub fn create_env_from_vars_with_client_env<I>(
+    vars: I,
+    policy: &ShellEnvironmentPolicy,
+    thread_id: Option<&str>,
+    client_env: Option<&ClientLaunchEnvironment>,
+) -> HashMap<String, String>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    let mut env_map = populate_env_with_client_env(vars, policy, thread_id, client_env);
 
     if cfg!(target_os = "windows") {
         // This is a workaround to address the failures we are seeing in the
@@ -117,6 +223,18 @@ pub fn populate_env<I>(
 where
     I: IntoIterator<Item = (String, String)>,
 {
+    populate_env_with_client_env(vars, policy, thread_id, /*client_env*/ None)
+}
+
+pub fn populate_env_with_client_env<I>(
+    vars: I,
+    policy: &ShellEnvironmentPolicy,
+    thread_id: Option<&str>,
+    client_env: Option<&ClientLaunchEnvironment>,
+) -> HashMap<String, String>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
     // Step 1 - determine the starting set of variables based on the
     // `inherit` strategy.
     let mut env_map: HashMap<String, String> = match policy.inherit {
@@ -138,13 +256,28 @@ where
         }
     };
 
-    let matches_any = |name: &str, patterns: &[EnvironmentVariablePattern]| -> bool {
-        patterns.iter().any(|pattern| pattern.matches(name))
-    };
+    // Step 1b - Apply client launch environment selection, clearing any
+    // matching daemon variables before inserting client-provided values.
+    if let Some(client_env) = client_env.filter(|client_env| !client_env.is_empty_selection()) {
+        env_map.retain(|name, _| !client_env.matches_selected(name));
+        #[cfg(windows)]
+        {
+            let client_keys_lower: HashSet<String> = client_env
+                .values
+                .keys()
+                .map(|key| key.to_ascii_lowercase())
+                .collect();
+            env_map
+                .retain(|existing, _| !client_keys_lower.contains(&existing.to_ascii_lowercase()));
+        }
+        for (key, value) in &client_env.values {
+            env_map.insert(key.clone(), value.clone());
+        }
+    }
 
     // Step 2 - Apply the default exclude if not disabled.
     if !policy.ignore_default_excludes {
-        let default_excludes = vec![
+        let default_excludes = [
             EnvironmentVariablePattern::new_case_insensitive("*KEY*"),
             EnvironmentVariablePattern::new_case_insensitive("*SECRET*"),
             EnvironmentVariablePattern::new_case_insensitive("*TOKEN*"),
@@ -171,11 +304,13 @@ where
 
     // Step 6 - Populate the thread ID environment variable when provided.
     if let Some(thread_id) = thread_id {
+        #[cfg(windows)]
+        env_map.retain(|existing, _| !existing.eq_ignore_ascii_case(CODEX_THREAD_ID_ENV_VAR));
         env_map.insert(CODEX_THREAD_ID_ENV_VAR.to_string(), thread_id.to_string());
     }
 
-    // Restricted launch context cannot be restored through user-provided shell
-    // environment overrides.
+    // Step 7 - Restricted launch context cannot be restored through user-provided
+    // shell environment overrides.
     env_map.retain(|name, _| !is_non_inheritable_env_var(name));
 
     env_map
