@@ -2013,3 +2013,77 @@ fn brokered_credential_exports_stop_when_startup_makes_credential_readonly() {
         "protected command unexpectedly ran"
     );
 }
+
+#[test]
+fn maybe_wrap_shell_lc_with_snapshot_and_client_env_preserves_client_env_and_unsets_absent() {
+    let dir = tempdir().expect("create temp dir");
+    let snapshot_path = dir.path().join("snapshot.sh");
+    std::fs::write(
+        &snapshot_path,
+        "# Snapshot file\nexport CLIENT_EXACT=rc-stale\nexport CLIENT_ABSENT_EXACT=rc-stale\nexport CTX_PRESENT=rc-stale\nexport CTX_ABSENT=rc-stale\nexport POLICY_SET_VAR=rc-stale\nexport PATH='/snapshot/bin'\n",
+    )
+    .expect("write snapshot");
+    let (session_shell, shell_snapshot) =
+        shell_with_snapshot(ShellType::Bash, "/bin/bash", snapshot_path.abs());
+    let command = vec![
+        "/bin/bash".to_string(),
+        "-lc".to_string(),
+        "printf '%s|%s|%s|%s|%s|%s' \"${CLIENT_EXACT-unset}\" \"${CLIENT_ABSENT_EXACT-unset}\" \"${CTX_PRESENT-unset}\" \"${CTX_ABSENT-unset}\" \"${POLICY_SET_VAR-unset}\" \"$PATH\"".to_string(),
+    ];
+    let client_env = ClientLaunchEnvironment::from_pattern_strings(
+        ["CLIENT_EXACT", "CLIENT_ABSENT_EXACT", "CTX_*", "PATH"],
+        [
+            ("CLIENT_EXACT".to_string(), "client-secret-1".to_string()),
+            ("CTX_PRESENT".to_string(), "client-secret-2".to_string()),
+            ("PATH".to_string(), "/client/bin:/usr/bin:/bin".to_string()),
+        ],
+    );
+    let explicit_env_overrides =
+        HashMap::from([("POLICY_SET_VAR".to_string(), "policy-wins".to_string())]);
+    let env = HashMap::from([
+        ("CLIENT_EXACT".to_string(), "client-secret-1".to_string()),
+        ("CTX_PRESENT".to_string(), "client-secret-2".to_string()),
+        ("POLICY_SET_VAR".to_string(), "policy-wins".to_string()),
+        ("PATH".to_string(), "/client/bin:/usr/bin:/bin".to_string()),
+    ]);
+    let snapshot_exported_keys = vec![
+        "CLIENT_EXACT".to_string(),
+        "CLIENT_ABSENT_EXACT".to_string(),
+        "CTX_PRESENT".to_string(),
+        "CTX_ABSENT".to_string(),
+        "POLICY_SET_VAR".to_string(),
+        "PATH".to_string(),
+    ];
+    let mut runtime_path_prepends = RuntimePathPrepends::default();
+    runtime_path_prepends.prepend(&mut HashMap::new(), Path::new("/codex/pkg/bin"));
+
+    let rewritten = maybe_wrap_shell_lc_with_snapshot_and_client_env(
+        &command,
+        &session_shell,
+        Some(&shell_snapshot),
+        &explicit_env_overrides,
+        &env,
+        &runtime_path_prepends,
+        &snapshot_exported_keys,
+        Some(&client_env),
+    );
+
+    // Client values must never be embedded in argv.
+    let joined_argv = rewritten.join("\n");
+    assert!(!joined_argv.contains("client-secret-1"));
+    assert!(!joined_argv.contains("client-secret-2"));
+    assert!(!joined_argv.contains("/client/bin"));
+    assert!(!joined_argv.contains("/codex/pkg/bin"));
+
+    let output = Command::new(&rewritten[0])
+        .args(&rewritten[1..])
+        .env_clear()
+        .envs(&env)
+        .output()
+        .expect("run rewritten command");
+    assert!(output.status.success(), "command failed: {output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "client-secret-1|unset|client-secret-2|unset|policy-wins|/client/bin:/usr/bin:/bin"
+    );
+}

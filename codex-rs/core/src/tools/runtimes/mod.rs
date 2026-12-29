@@ -27,6 +27,7 @@ use codex_network_proxy::PROXY_ENV_KEYS;
 use codex_network_proxy::PROXY_GIT_SSH_COMMAND_ENV_KEY;
 pub(crate) use codex_network_proxy::is_managed_proxy_env_var;
 pub(crate) use codex_network_proxy::strip_managed_proxy_env;
+use codex_protocol::shell_environment::ClientLaunchEnvironment;
 use codex_protocol::shell_environment::is_non_inheritable_env_var;
 use codex_shell_command::shell_snapshot::SNAPSHOT_BROKERED_UNSET_ENV_PREFIX;
 use codex_shell_command::shell_snapshot::SNAPSHOT_BROKERED_VALUE_ENV_PREFIX;
@@ -283,6 +284,7 @@ pub(crate) fn prepare_brokered_shell_snapshot_env(
 /// `runtime_path_prepends` contains Codex-owned PATH entries already applied to
 /// the live `env`; snapshot wrapping replays them after restoring the snapshot
 /// PATH unless the user explicitly overrides `PATH`.
+#[cfg(test)]
 pub(crate) fn maybe_wrap_shell_lc_with_snapshot(
     command: &[String],
     session_shell: &Shell,
@@ -290,6 +292,29 @@ pub(crate) fn maybe_wrap_shell_lc_with_snapshot(
     explicit_env_overrides: &HashMap<String, String>,
     env: &HashMap<String, String>,
     runtime_path_prepends: &RuntimePathPrepends,
+) -> Vec<String> {
+    maybe_wrap_shell_lc_with_snapshot_and_client_env(
+        command,
+        session_shell,
+        shell_snapshot,
+        explicit_env_overrides,
+        env,
+        runtime_path_prepends,
+        &[],
+        /*client_env*/ None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn maybe_wrap_shell_lc_with_snapshot_and_client_env(
+    command: &[String],
+    session_shell: &Shell,
+    shell_snapshot: Option<&AbsolutePathBuf>,
+    explicit_env_overrides: &HashMap<String, String>,
+    env: &HashMap<String, String>,
+    runtime_path_prepends: &RuntimePathPrepends,
+    snapshot_exported_keys: &[String],
+    client_env: Option<&ClientLaunchEnvironment>,
 ) -> Vec<String> {
     if cfg!(windows) {
         return command.to_vec();
@@ -351,16 +376,44 @@ pub(crate) fn maybe_wrap_shell_lc_with_snapshot(
             override_env.insert(key.to_string(), value.clone());
         }
     }
+    let client_env = client_env.filter(|env| !env.is_empty_selection());
+    let exact_client_patterns: Vec<String> = client_env
+        .map(|client_env| {
+            client_env
+                .selected_patterns()
+                .iter()
+                .map(ToString::to_string)
+                .filter(|pattern| {
+                    !pattern.contains('*')
+                        && !pattern.contains('?')
+                        && is_valid_shell_variable_name(pattern)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut restore_keys = vec![
+        CODEX_PERMISSION_PROFILE_ENV_VAR,
+        CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS_ENV_VAR,
+        PLUGIN_METRICS_OUTPUT_ENV_VAR,
+        CODEX_TOOL_CALL_ID_ENV_VAR,
+    ];
+    if let Some(client_env) = client_env {
+        restore_keys.extend(
+            env.keys()
+                .map(String::as_str)
+                .filter(|key| client_env.matches_selected(key)),
+        );
+        restore_keys.extend(
+            snapshot_exported_keys
+                .iter()
+                .map(String::as_str)
+                .filter(|key| client_env.matches_selected(key)),
+        );
+        restore_keys.extend(exact_client_patterns.iter().map(String::as_str));
+    }
     // Do not let a snapshot resurrect stale runtime state when it is inactive.
-    let (override_captures, override_exports) = build_override_exports(
-        &override_env,
-        &[
-            CODEX_PERMISSION_PROFILE_ENV_VAR,
-            CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS_ENV_VAR,
-            PLUGIN_METRICS_OUTPUT_ENV_VAR,
-            CODEX_TOOL_CALL_ID_ENV_VAR,
-        ],
-    );
+    let (override_captures, override_exports) =
+        build_override_exports(&override_env, &restore_keys);
     let (proxy_captures, proxy_exports) = build_proxy_env_exports(env);
     let (env_captures, replayed_startup_capture, env_exports) = if brokered {
         let bash_env_key = SNAPSHOT_ORIGINAL_BASH_ENV_ENV_KEY;
@@ -470,8 +523,15 @@ unset __CODEX_SNAPSHOT_ORIGINAL_ENV_SET __CODEX_SNAPSHOT_ORIGINAL_ENV \
     } else {
         command[2].clone()
     };
-    let runtime_path_prepend_exports =
-        runtime_path_prepends.shell_exports_after_snapshot(explicit_env_overrides);
+    let skip_runtime_path_prepends = explicit_env_overrides.contains_key("PATH")
+        || client_env.is_some_and(|client_env| {
+            client_env.matches_selected("PATH") && env.contains_key("PATH")
+        });
+    let runtime_path_prepend_exports = if skip_runtime_path_prepends {
+        String::new()
+    } else {
+        runtime_path_prepends.shell_exports_after_snapshot(explicit_env_overrides)
+    };
     let override_captures = join_shell_blocks([
         outer_brokered_credential_exports.clone(),
         override_captures,

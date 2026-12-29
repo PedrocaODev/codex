@@ -24,6 +24,7 @@ use crate::exec_env::CODEX_PERMISSION_PROFILE_ENV_VAR;
 use crate::exec_env::CODEX_THREAD_ID_ENV_VAR;
 use crate::exec_env::CODEX_VERSION_ENV_VAR;
 use crate::exec_env::create_env;
+use crate::exec_env::create_env_with_client_env;
 use crate::exec_env::inject_apply_patch_env;
 use crate::exec_env::inject_permission_profile_env;
 use crate::exec_env::inject_session_env;
@@ -86,6 +87,7 @@ use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ExecCommandSource;
 use codex_protocol::protocol::TerminalInteractionEvent;
 use codex_protocol::sandbox::SandboxType;
+use codex_protocol::shell_environment::ClientLaunchEnvironment;
 use codex_protocol::shell_environment::is_non_inheritable_env_var;
 use codex_tools::ToolName;
 use codex_utils_head_tail_buffer::HeadTailBuffer;
@@ -135,11 +137,26 @@ pub(super) fn apply_unified_exec_env(mut env: HashMap<String, String>) -> HashMa
 pub(crate) fn exec_env_policy_from_shell_policy(
     policy: &ShellEnvironmentPolicy,
 ) -> codex_exec_server::ExecEnvPolicy {
+    exec_env_policy_from_shell_policy_with_client_env(policy, /*client_env*/ None)
+}
+
+pub(crate) fn exec_env_policy_from_shell_policy_with_client_env(
+    policy: &ShellEnvironmentPolicy,
+    client_env: Option<&ClientLaunchEnvironment>,
+) -> codex_exec_server::ExecEnvPolicy {
     let mut exclude = policy
         .exclude
         .iter()
         .map(std::string::ToString::to_string)
         .collect::<Vec<_>>();
+    if let Some(client_env) = client_env.filter(|env| !env.is_empty_selection()) {
+        exclude.extend(
+            client_env
+                .selected_patterns()
+                .iter()
+                .map(ToString::to_string),
+        );
+    }
     exclude.extend([
         CODEX_PERMISSION_PROFILE_ENV_VAR.to_string(),
         CODEX_VERSION_ENV_VAR.to_string(),
@@ -200,6 +217,7 @@ fn exec_server_env_for_request(
         let mut env =
             env_overlay_for_exec_server(request.env(), &exec_server_env_config.local_policy_env);
         if request.exec_server_shell_snapshot.is_some()
+            && !exec_server_env_config.preserve_path_override_with_shell_snapshot
             && !exec_server_env_config.policy.r#set.contains_key("PATH")
         {
             env.remove("PATH");
@@ -1584,8 +1602,29 @@ impl UnifiedExecProcessManager {
     ) -> Result<(UnifiedExecAttempt, Option<DeferredNetworkApproval>), UnifiedExecError> {
         let prepared = &request.prepared;
         let shell_environment_policy = prepared.turn_environment.shell_environment_policy();
-        let local_policy_env = create_env(shell_environment_policy, /*thread_id*/ None);
-        let mut env = local_policy_env.clone();
+        let environment_is_remote = prepared.turn_environment.environment().is_remote();
+        let turn_client_env = (!environment_is_remote)
+            .then(|| context.step_context.turn.client_launch_environment.as_ref())
+            .flatten()
+            .filter(|env| !env.is_empty_selection());
+        let (local_policy_env, mut env) = if let Some(client_env) = turn_client_env {
+            let mut local_policy = shell_environment_policy.clone();
+            local_policy
+                .exclude
+                .extend(client_env.selected_patterns().iter().cloned());
+            (
+                create_env(&local_policy, /*thread_id*/ None),
+                create_env_with_client_env(
+                    shell_environment_policy,
+                    /*thread_id*/ None,
+                    Some(client_env),
+                ),
+            )
+        } else {
+            let local_policy_env = create_env(shell_environment_policy, /*thread_id*/ None);
+            let env = local_policy_env.clone();
+            (local_policy_env, env)
+        };
         #[cfg(windows)]
         env.retain(|name, _| !name.eq_ignore_ascii_case(CODEX_THREAD_ID_ENV_VAR));
         env.insert(
@@ -1602,8 +1641,13 @@ impl UnifiedExecProcessManager {
         let mut explicit_env_overrides = shell_environment_policy.r#set.clone();
         strip_output_env(&mut explicit_env_overrides);
         let exec_server_env_config = ExecServerEnvConfig {
-            policy: exec_env_policy_from_shell_policy(shell_environment_policy),
+            policy: exec_env_policy_from_shell_policy_with_client_env(
+                shell_environment_policy,
+                turn_client_env,
+            ),
             local_policy_env,
+            preserve_path_override_with_shell_snapshot: turn_client_env
+                .is_some_and(|env| env.matches_selected("PATH")),
         };
         let shell_snapshot = shell_snapshot_request(prepared, context);
         let mut orchestrator = ToolOrchestrator::new();

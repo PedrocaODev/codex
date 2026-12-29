@@ -1038,6 +1038,7 @@ async fn snapshot_discovers_and_redacts_shell_initialized_credentials() -> Resul
     let snapshot_file = ShellSnapshotFile {
         path,
         credentials,
+        exported_keys: Vec::new(),
         shell_environment_policy: ShellEnvironmentPolicy::default(),
     };
     let unset_credential_keys = snapshot_file
@@ -1361,6 +1362,7 @@ async fn snapshot_discovers_and_redacts_shell_initialized_credentials() -> Resul
             shell_environment_policy: ShellEnvironmentPolicy::default(),
             path: partially_filtered_path,
             credentials: filtered_credentials,
+            exported_keys: Vec::new(),
         };
         let mut fail_open_env = HashMap::new();
         filtered_snapshot
@@ -1503,6 +1505,7 @@ async fn snapshot_discovers_and_restores_inherited_credential_aliases() -> Resul
         shell_environment_policy: ShellEnvironmentPolicy::default(),
         path: inherited_path,
         credentials: inherited_credentials,
+        exported_keys: Vec::new(),
     };
     let real_hidden_header = "prefix\"ghp_hidden_alias_secret\"suffix";
     let real_header = "Bearer ghp_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefgh";
@@ -1618,6 +1621,7 @@ async fn snapshot_discovers_and_restores_inherited_credential_aliases() -> Resul
             shell_environment_policy: ShellEnvironmentPolicy::default(),
             path: dir.path().join("hostless-snapshot.sh").abs(),
             credentials,
+            exported_keys: Vec::new(),
         };
         let policy = &inherited_credential_broker.shell_environment_policy;
         let mut restored = HashMap::new();
@@ -1676,6 +1680,7 @@ async fn snapshot_discovers_and_restores_inherited_credential_aliases() -> Resul
                 shell_environment_policy: ShellEnvironmentPolicy::default(),
                 path: dir.path().join("hostless-alias-snapshot.sh").abs(),
                 credentials,
+                exported_keys: Vec::new(),
             };
             std::fs::write(&snapshot_file.path, snapshot)?;
             let mut env = HashMap::from([("AUTH_HEADER".to_string(), format!("Bearer {real}"))]);

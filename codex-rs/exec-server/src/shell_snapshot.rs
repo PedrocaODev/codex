@@ -18,6 +18,7 @@ use codex_network_proxy::PROXY_ACTIVE_ENV_KEY;
 use codex_network_proxy::RemoteCredentialBrokerCache;
 use codex_network_proxy::is_managed_mitm_ca_trust_bundle_path;
 use codex_network_proxy::strip_managed_proxy_env;
+use codex_protocol::config_types::EnvironmentVariablePattern;
 use codex_protocol::config_types::ShellEnvironmentPolicyInherit;
 use codex_protocol::shell_environment;
 use codex_protocol::shell_environment::CODEX_THREAD_ID_ENV_VAR;
@@ -476,6 +477,28 @@ done
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    if proxy.is_none()
+        && let Some(env_policy) = params.env_policy.as_ref()
+    {
+        let exclude_patterns: Vec<EnvironmentVariablePattern> = env_policy
+            .exclude
+            .iter()
+            .map(|pattern| EnvironmentVariablePattern::new_case_insensitive(pattern))
+            .collect();
+        for key in params.env.keys() {
+            let is_set = if cfg!(windows) {
+                env_policy
+                    .r#set
+                    .keys()
+                    .any(|set_key| set_key.eq_ignore_ascii_case(key))
+            } else {
+                env_policy.r#set.contains_key(key)
+            };
+            if !is_set && exclude_patterns.iter().any(|pattern| pattern.matches(key)) {
+                command.env_remove(key);
+            }
+        }
+    }
     if let Some(probe) = &probe {
         let fd = probe.as_raw_fd();
         // SAFETY: the caller owns the CLOEXEC reader through spawn. This only

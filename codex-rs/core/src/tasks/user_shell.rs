@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::exec::ExecCapturePolicy;
 use crate::exec::StdoutStream;
-use crate::exec_env::create_env;
+use crate::exec_env::create_env_with_client_env;
 use crate::exec_env::inject_apply_patch_env;
 use crate::exec_env::inject_session_env;
 use crate::sandboxing::ExecRequest;
@@ -22,7 +22,7 @@ use crate::shell::Shell;
 use crate::tools::runtimes::RuntimePathPrepends;
 #[cfg(unix)]
 use crate::tools::runtimes::apply_package_path_prepend;
-use crate::tools::runtimes::maybe_wrap_shell_lc_with_snapshot;
+use crate::tools::runtimes::maybe_wrap_shell_lc_with_snapshot_and_client_env;
 use crate::tools::runtimes::strip_managed_proxy_env;
 use crate::user_shell_command::user_shell_command_record_item;
 use codex_protocol::exec_output::ExecToolCallOutput;
@@ -33,6 +33,7 @@ use codex_protocol::items::TurnItem;
 use codex_protocol::protocol::ErrorEvent;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ExecCommandSource;
+use codex_protocol::shell_environment::ClientLaunchEnvironment;
 use codex_sandboxing::SandboxType;
 use codex_shell_command::parse_command::parse_command;
 use codex_thread_store::PersistContext;
@@ -104,8 +105,19 @@ pub(crate) async fn execute_user_shell_command(
         )
         .await;
     let shell_snapshot_location = shell_snapshot.as_ref().map(|snapshot| snapshot.path());
+    let snapshot_exported_keys = shell_snapshot
+        .as_ref()
+        .map_or(&[][..], |snapshot| snapshot.exported_keys());
     let shell_environment_policy = turn_environment.shell_environment_policy();
-    let mut exec_env_map = create_env(shell_environment_policy, Some(session.thread_id));
+    let client_env = turn_context
+        .client_launch_environment
+        .as_ref()
+        .filter(|env| !env.is_empty_selection());
+    let mut exec_env_map = create_env_with_client_env(
+        shell_environment_policy,
+        Some(session.thread_id),
+        client_env,
+    );
     inject_session_env(&mut exec_env_map, session.session_id());
     inject_apply_patch_env(&mut exec_env_map);
     if exec_env_map.contains_key(PROXY_ACTIVE_ENV_KEY) {
@@ -115,6 +127,8 @@ pub(crate) async fn execute_user_shell_command(
         &display_command,
         environment_shell,
         shell_snapshot_location.as_ref(),
+        snapshot_exported_keys,
+        client_env,
         &shell_environment_policy.r#set,
         &mut exec_env_map,
     );
@@ -310,15 +324,19 @@ fn prepare_user_shell_exec_command(
     display_command: &[String],
     shell: &Shell,
     shell_snapshot: Option<&AbsolutePathBuf>,
+    snapshot_exported_keys: &[String],
+    client_env: Option<&ClientLaunchEnvironment>,
     shell_environment_set: &HashMap<String, String>,
     exec_env_map: &mut HashMap<String, String>,
 ) -> Vec<String> {
     #[cfg(unix)]
     {
-        prepare_user_shell_exec_command_with_path_prepend(
+        prepare_user_shell_exec_command_with_path_prepend_and_client_env(
             display_command,
             shell,
             shell_snapshot,
+            snapshot_exported_keys,
+            client_env,
             shell_environment_set,
             exec_env_map,
             apply_package_path_prepend,
@@ -327,7 +345,7 @@ fn prepare_user_shell_exec_command(
 
     #[cfg(not(unix))]
     {
-        maybe_wrap_shell_lc_with_snapshot(
+        maybe_wrap_shell_lc_with_snapshot_and_client_env(
             display_command,
             shell,
             shell_snapshot,
@@ -337,6 +355,8 @@ fn prepare_user_shell_exec_command(
             // to the process PATH before create_env() builds exec_env_map.
             // RuntimePathPrepends is only needed for Unix shell snapshot replay.
             &RuntimePathPrepends::default(),
+            snapshot_exported_keys,
+            client_env,
         )
     }
 }
@@ -346,7 +366,7 @@ fn prepare_user_shell_exec_command(
 /// The callback mutates the live exec environment for commands that are not
 /// wrapped with a shell snapshot and records only the runtime-owned entries so
 /// snapshot wrapping can reapply them after restoring the user's snapshot PATH.
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 fn prepare_user_shell_exec_command_with_path_prepend(
     display_command: &[String],
     shell: &Shell,
@@ -355,16 +375,42 @@ fn prepare_user_shell_exec_command_with_path_prepend(
     exec_env_map: &mut HashMap<String, String>,
     prepend_runtime_path: impl FnOnce(&mut HashMap<String, String>, &mut RuntimePathPrepends),
 ) -> Vec<String> {
+    prepare_user_shell_exec_command_with_path_prepend_and_client_env(
+        display_command,
+        shell,
+        shell_snapshot,
+        &[],
+        /*client_env*/ None,
+        shell_environment_set,
+        exec_env_map,
+        prepend_runtime_path,
+    )
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn prepare_user_shell_exec_command_with_path_prepend_and_client_env(
+    display_command: &[String],
+    shell: &Shell,
+    shell_snapshot: Option<&AbsolutePathBuf>,
+    snapshot_exported_keys: &[String],
+    client_env: Option<&ClientLaunchEnvironment>,
+    shell_environment_set: &HashMap<String, String>,
+    exec_env_map: &mut HashMap<String, String>,
+    prepend_runtime_path: impl FnOnce(&mut HashMap<String, String>, &mut RuntimePathPrepends),
+) -> Vec<String> {
     let explicit_env_overrides = shell_environment_set.clone();
     let mut runtime_path_prepends = RuntimePathPrepends::default();
     prepend_runtime_path(exec_env_map, &mut runtime_path_prepends);
-    maybe_wrap_shell_lc_with_snapshot(
+    maybe_wrap_shell_lc_with_snapshot_and_client_env(
         display_command,
         shell,
         shell_snapshot,
         &explicit_env_overrides,
         exec_env_map,
         &runtime_path_prepends,
+        snapshot_exported_keys,
+        client_env,
     )
 }
 

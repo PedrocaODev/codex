@@ -432,3 +432,127 @@ fn snapshot_replay_size_limits(
     );
     assert_eq!(result.err().map(|(reason, _)| reason), expected_failure);
 }
+
+#[tokio::test]
+async fn snapshot_capture_excludes_client_env_across_shared_scope_turns() -> anyhow::Result<()> {
+    let home = tempfile::TempDir::new()?;
+    let profile = home.path().join(".bash_profile");
+    std::fs::write(
+        &profile,
+        "export EXAMPLE_CONTEXT_ID=rc-stale\nexport DERIVED_FROM_CTX=\"${EXAMPLE_CONTEXT_ID:-unset}\"\n",
+    )?;
+    let cache = ShellSnapshotCache::default();
+    let metrics = MetricsClient::new(
+        MetricsConfig::in_memory(
+            "test",
+            "codex-exec-server",
+            env!("CARGO_PKG_VERSION"),
+            InMemoryMetricExporter::default(),
+        )
+        .with_runtime_reader(),
+    )?;
+    let telemetry = ExecServerTelemetry::new(metrics);
+    let credential_brokers = codex_network_proxy::RemoteCredentialBrokerCache::default();
+
+    let run_turn = |client_value: Option<&str>| {
+        let client_value = client_value.map(str::to_string);
+        let home = home.path().to_path_buf();
+        let cache = &cache;
+        let telemetry = &telemetry;
+        let credential_brokers = &credential_brokers;
+        async move {
+            let mut env = HashMap::from([
+                ("HOME".to_string(), home.to_string_lossy().into_owned()),
+                ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+            ]);
+            if let Some(value) = client_value {
+                env.insert("EXAMPLE_CONTEXT_ID".to_string(), value);
+            }
+            let params = ExecParams {
+                metadata: Default::default(),
+                process_id: ProcessId::from("v2-client-env"),
+                argv: vec![
+                    "/bin/bash".to_string(),
+                    "-lc".to_string(),
+                    "printf '%s|%s' \"${EXAMPLE_CONTEXT_ID:-unset}\" \"${DERIVED_FROM_CTX:-unset}\"".to_string(),
+                ],
+                cwd: codex_utils_path_uri::PathUri::from_host_native_path(&home)?,
+                env,
+                env_policy: Some(ExecEnvPolicy {
+                    inherit: ShellEnvironmentPolicyInherit::All,
+                    ignore_default_excludes: true,
+                    exclude: vec!["EXAMPLE_CONTEXT_ID".to_string()],
+                    r#set: HashMap::new(),
+                    include_only: Vec::new(),
+                }),
+                shell_snapshot: Some(ShellSnapshotRequest {
+                    scope_id: "shared-scope".to_string(),
+                    shell: ShellInfo {
+                        name: "bash".to_string(),
+                        path: "/bin/bash".to_string(),
+                    },
+                }),
+                tty: false,
+                pipe_stdin: false,
+                arg0: None,
+                sandbox: None,
+                enforce_managed_network: false,
+                managed_network: None,
+                network_proxy: None,
+            };
+
+            let (mut prepared, _) = prepare_exec_request_with_telemetry(
+                &params,
+                params.env.clone(),
+                /*runtime_paths*/ None,
+                /*network_policy_decider*/ None,
+                /*network_policy_audit_observer*/ None,
+                credential_brokers,
+                &ProcessTelemetry::default(),
+            )
+            .await
+            .expect("prepare capture");
+            let snapshot_file = cache
+                .prepare(
+                    &params,
+                    &mut prepared,
+                    /*proxy*/ None,
+                    telemetry,
+                    CapturePurpose::Execution,
+                    credential_brokers,
+                )
+                .await
+                .expect("capture snapshot");
+            let request = prepared.into_command_request().expect("shell command");
+            let mut command = std::process::Command::new(&request.command[0]);
+            command
+                .args(&request.command[1..])
+                .env_clear()
+                .envs(&request.env);
+            #[cfg(unix)]
+            if let Some(file) = &snapshot_file {
+                use std::os::fd::AsRawFd;
+                use std::os::unix::process::CommandExt;
+                let fd = file.as_raw_fd();
+                // SAFETY: `snapshot_file` stays alive until after `output()`.
+                unsafe {
+                    command.pre_exec(move || {
+                        if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+            }
+            let output = command.output()?;
+            drop(snapshot_file);
+            anyhow::ensure!(output.status.success(), "command failed: {output:?}");
+            Ok::<String, anyhow::Error>(String::from_utf8_lossy(&output.stdout).into_owned())
+        }
+    };
+
+    assert_eq!(run_turn(Some("client-1")).await?, "client-1|rc-stale");
+    assert_eq!(run_turn(Some("client-2")).await?, "client-2|rc-stale");
+    assert_eq!(run_turn(None).await?, "unset|rc-stale");
+    Ok(())
+}

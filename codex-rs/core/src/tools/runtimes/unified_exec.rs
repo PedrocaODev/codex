@@ -24,7 +24,7 @@ use crate::tools::network_approval::NetworkApprovalSpec;
 use crate::tools::network_approval::remote_network_proxy_launch;
 use crate::tools::runtimes::RuntimePathPrepends;
 use crate::tools::runtimes::exec_env_for_sandbox_permissions;
-use crate::tools::runtimes::maybe_wrap_shell_lc_with_snapshot;
+use crate::tools::runtimes::maybe_wrap_shell_lc_with_snapshot_and_client_env;
 use crate::tools::runtimes::prepare_powershell_command_for_windows_sandbox;
 use crate::tools::sandboxing::Approvable;
 use crate::tools::sandboxing::ApprovalAction;
@@ -464,13 +464,24 @@ impl<'a> ToolRuntime<UnifiedExecRequest<'_>, UnifiedExecAttempt> for UnifiedExec
         }
         let mut snapshot_used = false;
         if !environment_is_remote {
-            let wrapped = maybe_wrap_shell_lc_with_snapshot(
+            let turn_client_env = ctx
+                .step_context
+                .turn
+                .client_launch_environment
+                .as_ref()
+                .filter(|env| !env.is_empty_selection());
+            let snapshot_exported_keys = shell_snapshot
+                .as_ref()
+                .map_or(&[][..], |snapshot| snapshot.exported_keys());
+            let wrapped = maybe_wrap_shell_lc_with_snapshot_and_client_env(
                 &command,
                 shell,
                 shell_snapshot_location.as_ref(),
                 &explicit_env_overrides,
                 &env,
                 &runtime_path_prepends,
+                snapshot_exported_keys,
+                turn_client_env,
             );
             snapshot_used = wrapped != command;
             command = wrapped;
@@ -505,7 +516,12 @@ impl<'a> ToolRuntime<UnifiedExecRequest<'_>, UnifiedExecAttempt> for UnifiedExec
             let outcome = if snapshot_used { "used" } else { "fallback" };
             metrics.record(&ctx.step_context.session_telemetry, wait, outcome);
         }
-        if req.shell_snapshot.is_some() {
+        if req.shell_snapshot.is_some()
+            && !req
+                .exec_server_env_config
+                .as_ref()
+                .is_some_and(|cfg| cfg.preserve_path_override_with_shell_snapshot)
+        {
             let exports =
                 runtime_path_prepends.shell_exports_after_snapshot(&explicit_env_overrides);
             if !exports.is_empty()

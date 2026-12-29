@@ -48,6 +48,17 @@ impl fmt::Debug for ValidatedTurnClientEnvironment {
     }
 }
 
+impl ValidatedTurnClientEnvironment {
+    pub fn into_client_launch_environment(
+        self,
+    ) -> codex_protocol::shell_environment::ClientLaunchEnvironment {
+        codex_protocol::shell_environment::ClientLaunchEnvironment::from_pattern_strings(
+            self.patterns,
+            self.values,
+        )
+    }
+}
+
 pub fn validate_turn_client_environment_ingress(
     client_environment: Option<TurnClientEnvironment>,
     allow_local_client_environment: bool,

@@ -48,6 +48,7 @@ use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::TurnEnvironmentSelection;
 use codex_protocol::sandbox::SandboxOverride;
+use codex_protocol::shell_environment::ClientLaunchEnvironment;
 use codex_protocol::turn_input::CyberAccessProgram;
 use codex_sandboxing::policy_transforms::effective_permission_profile;
 use codex_sandboxing::policy_transforms::merge_permission_profiles;
@@ -374,6 +375,7 @@ pub(crate) struct NewTurnContextOptions {
     pub(crate) cyber_access_program: Option<CyberAccessProgram>,
     pub(crate) daybreak_admission:
         Option<crate::agent::helper_daybreak::turn::DaybreakTurnAdmission>,
+    pub(crate) client_launch_environment: Option<ClientLaunchEnvironment>,
 }
 
 /// Unrecorded input shared with cleanup, even after the active task is detached.
@@ -387,6 +389,7 @@ pub struct TurnContext {
     /// Last history append before admission. Steers and tool outputs receive later sequences.
     pub(crate) history_sequence_at_start: u64,
     pub(crate) client_turn_id: Option<String>,
+    pub(crate) client_launch_environment: Option<ClientLaunchEnvironment>,
     pub(crate) trace_id: Option<String>,
     /// Call state at turn creation; model requests use the `StepContext` snapshot.
     pub(crate) realtime_active: bool,
@@ -526,6 +529,7 @@ impl TurnContext {
             sub_id,
             history_sequence_at_start: self.history_sequence_at_start,
             client_turn_id: None,
+            client_launch_environment: None,
             trace_id: current_span_trace_id(),
             realtime_active: self.realtime_active,
             code_mode_available: self.code_mode_available,
@@ -1006,6 +1010,7 @@ impl TurnContext {
             sub_id: self.sub_id.clone(),
             history_sequence_at_start: self.history_sequence_at_start,
             client_turn_id: self.client_turn_id.clone(),
+            client_launch_environment: self.client_launch_environment.clone(),
             trace_id: self.trace_id.clone(),
             realtime_active: self.realtime_active,
             code_mode_available: self.code_mode_available,
@@ -1320,6 +1325,7 @@ impl Session {
             sub_id,
             history_sequence_at_start: 0,
             client_turn_id: None,
+            client_launch_environment: None,
             trace_id: current_span_trace_id(),
             realtime_active: false,
             code_mode_available: true,
@@ -1662,6 +1668,7 @@ impl Session {
         turn_context.history_sequence_at_start = self.state.lock().await.history.input_sequence();
 
         turn_context.client_turn_id = options.client_turn_id;
+        turn_context.client_launch_environment = options.client_launch_environment;
         turn_context.final_output_json_schema = options.final_output_json_schema;
         turn_context.prompt_cache_ttl = options.prompt_cache_ttl;
         turn_context.cyber_access_program =

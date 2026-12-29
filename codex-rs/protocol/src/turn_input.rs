@@ -8,6 +8,7 @@ use crate::protocol::InterAgentCommunication;
 use crate::protocol::NonSteerableTurnKind;
 use crate::protocol::ThreadSettingsOverrides;
 use crate::protocol::W3cTraceContext;
+use crate::shell_environment::ClientLaunchEnvironment;
 use crate::user_input::UserInput;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -376,6 +377,8 @@ pub struct TurnStartOptions {
     /// Client attribution copied when spawning a child. Applied only to its initial
     /// turn; later parent updates do not change this snapshot.
     pub inherited_client_metadata: HashMap<String, String>,
+    /// Turn-scoped client launch environment overrides. Never persisted or inherited.
+    pub client_launch_environment: Option<ClientLaunchEnvironment>,
 }
 
 /// What Core did with input submitted through `start_or_steer_turn`.

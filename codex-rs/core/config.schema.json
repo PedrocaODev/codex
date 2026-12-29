@@ -5537,6 +5537,13 @@
           "description": "Pattern actions used by the canonical table representation.\n\nOrdinary config keeps accepting the legacy arrays above during the migration. Requirements will accept only this keyed form, keeping array compatibility isolated so the legacy fields can be deprecated later. Pattern keys merge case-insensitively across config layers, matching how the resulting patterns match environment variable names.",
           "type": "object"
         },
+        "forward_client_env": {
+          "description": "Case-insensitive exact names and `*`/`?` glob patterns of client environment variables to forward when connecting to a remote/daemon session. Empty or omitted disables forwarding. Orthogonal to `filters`, `exclude`, and `include_only`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "ignore_default_excludes": {
           "type": "boolean"
         },
@@ -10025,6 +10032,7 @@
         "exclude": null,
         "experimental_use_profile": null,
         "filters": null,
+        "forward_client_env": null,
         "ignore_default_excludes": null,
         "include_only": null,
         "inherit": null,

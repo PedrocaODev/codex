@@ -169,17 +169,17 @@ async fn interrupt_reply_waits_for_the_requested_turn(
             .turn
             .id
     } else {
-        processor
-            .turn_start_inner(
-                request_id(1),
-                turn,
-                /*app_server_client_name*/ None,
-                /*app_server_client_version*/ None,
-            )
-            .await
-            .expect("start turn")
-            .turn
-            .id
+        Box::pin(processor.turn_start_inner(
+            request_id(1),
+            turn,
+            /*app_server_client_name*/ None,
+            /*app_server_client_version*/ None,
+            /*validated_client_environment*/ None,
+        ))
+        .await
+        .expect("start turn")
+        .turn
+        .id
     };
     gates.stopped.notified().await;
     assert_eq!(

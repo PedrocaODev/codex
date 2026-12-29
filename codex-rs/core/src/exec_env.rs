@@ -6,6 +6,7 @@ use codex_protocol::config_types::EnvironmentVariablePattern;
 use codex_protocol::config_types::ShellEnvironmentPolicy;
 use codex_protocol::models::ActivePermissionProfile;
 use codex_protocol::shell_environment;
+use codex_protocol::shell_environment::ClientLaunchEnvironment;
 use std::collections::HashMap;
 
 pub use codex_protocol::shell_environment::CODEX_SESSION_ID_ENV_VAR;
@@ -35,6 +36,15 @@ pub fn create_env(
 ) -> HashMap<String, String> {
     let thread_id = thread_id.map(|thread_id| thread_id.to_string());
     shell_environment::create_env(policy, thread_id.as_deref())
+}
+
+pub fn create_env_with_client_env(
+    policy: &ShellEnvironmentPolicy,
+    thread_id: Option<ThreadId>,
+    client_env: Option<&ClientLaunchEnvironment>,
+) -> HashMap<String, String> {
+    let thread_id = thread_id.map(|thread_id| thread_id.to_string());
+    shell_environment::create_env_with_client_env(policy, thread_id.as_deref(), client_env)
 }
 
 /// Exposes the shared root-session identity and harness version to shell commands.

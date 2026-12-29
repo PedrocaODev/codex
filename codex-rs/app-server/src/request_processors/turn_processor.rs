@@ -208,7 +208,7 @@ impl TurnRequestProcessor {
         allow_local_client_environment: bool,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
         validate_user_input_image_urls(&params.input)?;
-        let _validated_client_environment =
+        let validated_client_environment =
             crate::client_environment::validate_turn_client_environment_ingress(
                 params.client_environment.take(),
                 allow_local_client_environment,
@@ -218,6 +218,7 @@ impl TurnRequestProcessor {
             params,
             app_server_client_name,
             app_server_client_version,
+            validated_client_environment,
         ))
         .await
         .map(|response| Some(response.into()))
@@ -688,6 +689,9 @@ impl TurnRequestProcessor {
         params: TurnStartParams,
         app_server_client_name: Option<String>,
         app_server_client_version: Option<String>,
+        validated_client_environment: Option<
+            crate::client_environment::ValidatedTurnClientEnvironment,
+        >,
     ) -> Result<TurnStartResponse, JSONRPCErrorError> {
         let (thread_id, thread) =
             self.load_thread(&params.thread_id)
@@ -862,6 +866,9 @@ impl TurnRequestProcessor {
                         service_tier: params.service_tier_for_turn,
                         prompt_cache_ttl: None,
                         cyber_access_program: params.cyber_access_program.map(Into::into),
+                        client_launch_environment: validated_client_environment.map(
+                            crate::client_environment::ValidatedTurnClientEnvironment::into_client_launch_environment,
+                        ),
                         ..Default::default()
                     })
                     .with_additional_context(additional_context)

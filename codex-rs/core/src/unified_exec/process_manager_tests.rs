@@ -261,6 +261,7 @@ async fn exec_server_params_use_path_uri_and_env_policy_overlay_contract() {
                 "/client/custom-ca.pem".to_string(),
             ),
         ]),
+        preserve_path_override_with_shell_snapshot: false,
     });
     request.exec_server_enforce_managed_network = true;
     request.exec_server_managed_network = Some(managed_network.clone());
@@ -971,4 +972,139 @@ async fn pruning_does_not_evict_live_process_while_exited_process_is_finalizing(
         (pruned.map(|entry| entry.process_id), store.processes.len()),
         (None, MAX_UNIFIED_EXEC_PROCESSES)
     );
+}
+
+#[test]
+fn exec_env_policy_from_shell_policy_with_client_env_appends_patterns_without_values() {
+    let policy = ShellEnvironmentPolicy {
+        inherit: codex_protocol::config_types::ShellEnvironmentPolicyInherit::Core,
+        ignore_default_excludes: false,
+        exclude: vec![
+            codex_protocol::config_types::EnvironmentVariablePattern::new_case_insensitive(
+                "EXISTING_*",
+            ),
+        ],
+        r#set: HashMap::from([("POLICY_KEY".to_string(), "policy-val".to_string())]),
+        include_only: Vec::new(),
+        ..Default::default()
+    };
+    let client_env = ClientLaunchEnvironment::from_pattern_strings(
+        ["CLIENT_EXACT", "CTX_*"],
+        [
+            ("CLIENT_EXACT".to_string(), "secret-client-val".to_string()),
+            ("CTX_ONE".to_string(), "secret-ctx-val".to_string()),
+        ],
+    );
+
+    let exec_policy = exec_env_policy_from_shell_policy_with_client_env(&policy, Some(&client_env));
+    assert!(exec_policy.exclude.contains(&"EXISTING_*".to_string()));
+    assert!(exec_policy.exclude.contains(&"CLIENT_EXACT".to_string()));
+    assert!(exec_policy.exclude.contains(&"CTX_*".to_string()));
+    assert_eq!(
+        exec_policy.r#set.get("POLICY_KEY").map(String::as_str),
+        Some("policy-val")
+    );
+    assert!(!exec_policy.r#set.contains_key("CLIENT_EXACT"));
+    assert!(!exec_policy.r#set.contains_key("CTX_ONE"));
+    let debug = format!("{exec_policy:?}");
+    assert!(!debug.contains("secret-client-val"));
+    assert!(!debug.contains("secret-ctx-val"));
+}
+
+#[tokio::test]
+async fn exec_server_params_for_request_overlays_client_env_and_preserves_path_when_configured() {
+    let cwd = PathUri::parse("file:///tmp").expect("test cwd");
+    let launch = SandboxExecRequest {
+        command: vec!["/bin/echo".to_string(), "ok".to_string()],
+        native_program: None,
+        attached_fds: Vec::new(),
+        cwd: cwd.clone(),
+        sandbox_policy_cwd: cwd,
+        env: HashMap::from([
+            ("HOME".to_string(), "/daemon-home".to_string()),
+            ("PATH".to_string(), "/client/bin:/usr/bin".to_string()),
+            ("CLIENT_FORWARDED".to_string(), "client-val".to_string()),
+        ]),
+        network: None,
+        network_environment_id: None,
+        sandbox: SandboxType::None,
+        sandbox_override: SandboxOverride::NoOverride,
+        windows_sandbox_level: WindowsSandboxLevel::Disabled,
+        permission_profile: Default::default(),
+        arg0: None,
+    };
+    let mut request = ExecRequest::from_sandbox_exec_request(
+        launch,
+        ExecOptions {
+            expiration: crate::exec::ExecExpiration::DefaultTimeout,
+            capture_policy: crate::exec::ExecCapturePolicy::ShellTool,
+        },
+        &[],
+    )
+    .await
+    .expect("exec request");
+
+    request.exec_server_shell_snapshot = Some(codex_exec_server::ShellSnapshotRequest {
+        scope_id: "scope-1".to_string(),
+        shell: codex_exec_server::ShellInfo {
+            name: "bash".to_string(),
+            path: "/bin/bash".to_string(),
+        },
+    });
+    request.exec_server_env_config = Some(ExecServerEnvConfig {
+        policy: codex_exec_server::ExecEnvPolicy {
+            inherit: codex_protocol::config_types::ShellEnvironmentPolicyInherit::Core,
+            ignore_default_excludes: false,
+            exclude: vec!["CLIENT_FORWARDED".to_string(), "CLIENT_ABSENT".to_string()],
+            r#set: HashMap::new(),
+            include_only: Vec::new(),
+        },
+        local_policy_env: HashMap::from([
+            ("HOME".to_string(), "/daemon-home".to_string()),
+            ("PATH".to_string(), "/daemon/bin:/usr/bin".to_string()),
+        ]),
+        preserve_path_override_with_shell_snapshot: true,
+    });
+
+    let params = exec_server_params_for_request(
+        /*process_id*/ 7,
+        &request,
+        /*tool_ctx*/ None,
+        codex_sandboxing::WindowsSandboxProxySettingsMode::Preserve,
+        /*tty*/ false,
+    );
+    assert_eq!(
+        params.env.get("CLIENT_FORWARDED").map(String::as_str),
+        Some("client-val")
+    );
+    assert!(!params.env.contains_key("CLIENT_ABSENT"));
+    assert!(!params.env.contains_key("HOME"));
+    assert_eq!(
+        params.env.get("PATH").map(String::as_str),
+        Some("/client/bin:/usr/bin")
+    );
+
+    // When preserve_path_override_with_shell_snapshot is false with a snapshot, PATH is removed.
+    if let Some(cfg) = request.exec_server_env_config.as_mut() {
+        cfg.preserve_path_override_with_shell_snapshot = false;
+    }
+    let params_no_path = exec_server_params_for_request(
+        /*process_id*/ 8,
+        &request,
+        /*tool_ctx*/ None,
+        codex_sandboxing::WindowsSandboxProxySettingsMode::Preserve,
+        /*tty*/ false,
+    );
+    assert!(!params_no_path.env.contains_key("PATH"));
+
+    // Remote environments have exec_server_env_config: None and env_policy: None.
+    request.exec_server_env_config = None;
+    let params_remote = exec_server_params_for_request(
+        /*process_id*/ 9,
+        &request,
+        /*tool_ctx*/ None,
+        codex_sandboxing::WindowsSandboxProxySettingsMode::Preserve,
+        /*tty*/ false,
+    );
+    assert!(params_remote.env_policy.is_none());
 }

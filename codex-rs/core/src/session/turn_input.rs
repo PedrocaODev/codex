@@ -171,6 +171,7 @@ impl PreparedTurnInputSettings {
             // Only a live user offer can carry a retry request into a new turn.
             cyber_fallback: _,
             inherited_client_metadata,
+            client_launch_environment,
         } = self.start_options;
         // Children inherit the queue trigger for attribution. Only the original
         // queued message carries a one-shot admission, including an unset choice.
@@ -196,6 +197,7 @@ impl PreparedTurnInputSettings {
             prompt_cache_ttl,
             cyber_access_program,
             daybreak_admission,
+            client_launch_environment,
         };
         let turn_context = match kind {
             TurnStartKind::User | TurnStartKind::Recovery => Some(

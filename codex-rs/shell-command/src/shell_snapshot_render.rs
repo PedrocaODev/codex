@@ -12,6 +12,13 @@ impl CapturedSnapshot<'_> {
         format!("{}{}", self.state, self.aliases)
     }
 
+    pub fn all_export_keys(&self) -> Vec<String> {
+        self.exports
+            .iter()
+            .map(|export| export.key.to_string())
+            .collect()
+    }
+
     /// Persist only exports admitted by the policy. Explicit overrides are supplied
     /// by the command environment; never retain their original captured values.
     pub fn render_script(&self, policy: &ShellEnvironmentPolicy) -> String {

@@ -1547,3 +1547,76 @@ async fn scored_prompt_keeps_its_submission_item_id() {
     );
     session.abort_turn(TurnAbortReason::Interrupted).await;
 }
+
+#[tokio::test]
+async fn client_launch_environment_is_scoped_to_started_turn_and_redacted_in_debug() {
+    let (session, _first, _rx) = make_session_and_context_with_rx().await;
+    let client_env =
+        codex_protocol::shell_environment::ClientLaunchEnvironment::from_pattern_strings(
+            ["CLIENT_SECRET_KEY"],
+            [(
+                "CLIENT_SECRET_KEY".to_string(),
+                "super-secret-value".to_string(),
+            )],
+        );
+    let start_options = TurnStartOptions {
+        client_launch_environment: Some(client_env.clone()),
+        ..Default::default()
+    };
+    let start_options_debug = format!("{start_options:?}");
+    assert!(!start_options_debug.contains("CLIENT_SECRET_KEY"));
+    assert!(!start_options_debug.contains("super-secret-value"));
+
+    let prepared = PreparedTurnInputSettings::prepare(
+        &session,
+        ThreadSettingsOverrides::default(),
+        start_options,
+    )
+    .await
+    .expect("prepare started settings");
+    let started_turn = prepared
+        .apply_started(&session, "sub-1".to_string(), TurnStartKind::User)
+        .await
+        .expect("apply started settings")
+        .expect("user start permitted");
+    assert_eq!(started_turn.client_launch_environment, Some(client_env));
+    let turn_context_debug = format!("{started_turn:?}");
+    assert!(!turn_context_debug.contains("CLIENT_SECRET_KEY"));
+    assert!(!turn_context_debug.contains("super-secret-value"));
+
+    // Steering does not carry or overwrite client_launch_environment.
+    let prepared_steer = PreparedTurnInputSettings::prepare(
+        &session,
+        ThreadSettingsOverrides::default(),
+        TurnStartOptions {
+            client_launch_environment: Some(
+                codex_protocol::shell_environment::ClientLaunchEnvironment::from_pattern_strings(
+                    ["STEER_KEY"],
+                    [("STEER_KEY".to_string(), "steer-val".to_string())],
+                ),
+            ),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("prepare steer settings");
+    prepared_steer
+        .apply_steered(&session, "sub-steer".to_string())
+        .await
+        .expect("apply steered settings");
+
+    // Subsequent started turn without client_launch_environment does not inherit it.
+    let prepared_next = PreparedTurnInputSettings::prepare(
+        &session,
+        ThreadSettingsOverrides::default(),
+        TurnStartOptions::default(),
+    )
+    .await
+    .expect("prepare next settings");
+    let next_turn = prepared_next
+        .apply_started(&session, "sub-2".to_string(), TurnStartKind::User)
+        .await
+        .expect("apply next settings")
+        .expect("next user start permitted");
+    assert_eq!(next_turn.client_launch_environment, None);
+}

@@ -44,6 +44,7 @@ pub(crate) struct ExecOptions {
 pub(crate) struct ExecServerEnvConfig {
     pub(crate) policy: codex_exec_server::ExecEnvPolicy,
     pub(crate) local_policy_env: HashMap<String, String>,
+    pub(crate) preserve_path_override_with_shell_snapshot: bool,
 }
 
 #[derive(Debug)]

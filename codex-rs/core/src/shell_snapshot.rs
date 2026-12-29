@@ -86,6 +86,7 @@ impl SnapshotCredentialBrokerState {
 pub(crate) struct ShellSnapshotFile {
     path: AbsolutePathBuf,
     credentials: Option<SnapshotCredentials>,
+    exported_keys: Vec<String>,
     pub(crate) shell_environment_policy: ShellEnvironmentPolicy,
 }
 
@@ -297,7 +298,7 @@ impl ShellSnapshot {
         });
 
         // Make the new snapshot.
-        let credentials = write_shell_snapshot(
+        let (exported_keys, credentials) = write_shell_snapshot_with_exported_keys(
             shell,
             &temp_path,
             session_cwd,
@@ -341,12 +342,17 @@ impl ShellSnapshot {
         Ok(ShellSnapshotFile {
             path,
             credentials,
+            exported_keys,
             shell_environment_policy: shell_environment_policy.clone(),
         })
     }
 }
 
 impl ShellSnapshotFile {
+    pub(crate) fn exported_keys(&self) -> &[String] {
+        &self.exported_keys
+    }
+
     pub(crate) fn is_brokered_for(
         &self,
         shell_environment_policy: &ShellEnvironmentPolicy,
@@ -550,6 +556,7 @@ impl Drop for ShellSnapshotFile {
     }
 }
 
+#[cfg(test)]
 async fn write_shell_snapshot(
     shell: &Shell,
     output_path: &AbsolutePathBuf,
@@ -558,11 +565,31 @@ async fn write_shell_snapshot(
     credential_broker: Option<&SnapshotCredentialBroker>,
     sandbox: Option<&ShellSnapshotSandbox>,
 ) -> Result<Option<SnapshotCredentials>> {
+    let (_exported_keys, credentials) = write_shell_snapshot_with_exported_keys(
+        shell,
+        output_path,
+        cwd,
+        shell_environment_policy,
+        credential_broker,
+        sandbox,
+    )
+    .await?;
+    Ok(credentials)
+}
+
+async fn write_shell_snapshot_with_exported_keys(
+    shell: &Shell,
+    output_path: &AbsolutePathBuf,
+    cwd: &AbsolutePathBuf,
+    shell_environment_policy: &ShellEnvironmentPolicy,
+    credential_broker: Option<&SnapshotCredentialBroker>,
+    sandbox: Option<&ShellSnapshotSandbox>,
+) -> Result<(Vec<String>, Option<SnapshotCredentials>)> {
     let shell_type = shell.shell_type;
     if shell_type == ShellType::PowerShell || shell_type == ShellType::Cmd {
         bail!("Shell snapshot not supported yet for {shell_type:?}");
     }
-    let (snapshot, credentials) = capture_snapshot(
+    let (snapshot, exported_keys, credentials) = capture_snapshot_with_exported_keys(
         shell,
         cwd,
         shell_environment_policy,
@@ -583,9 +610,10 @@ async fn write_shell_snapshot(
         .await
         .with_context(|| format!("Failed to write snapshot to {snapshot_path}"))?;
 
-    Ok(credentials)
+    Ok((exported_keys, credentials))
 }
 
+#[cfg(test)]
 async fn capture_snapshot(
     shell: &Shell,
     cwd: &AbsolutePathBuf,
@@ -593,6 +621,24 @@ async fn capture_snapshot(
     credential_broker: Option<&SnapshotCredentialBroker>,
     sandbox: Option<&ShellSnapshotSandbox>,
 ) -> Result<(String, Option<SnapshotCredentials>)> {
+    let (snapshot, _exported_keys, credentials) = capture_snapshot_with_exported_keys(
+        shell,
+        cwd,
+        shell_environment_policy,
+        credential_broker,
+        sandbox,
+    )
+    .await?;
+    Ok((snapshot, credentials))
+}
+
+async fn capture_snapshot_with_exported_keys(
+    shell: &Shell,
+    cwd: &AbsolutePathBuf,
+    shell_environment_policy: &ShellEnvironmentPolicy,
+    credential_broker: Option<&SnapshotCredentialBroker>,
+    sandbox: Option<&ShellSnapshotSandbox>,
+) -> Result<(String, Vec<String>, Option<SnapshotCredentials>)> {
     let broker_config_revision = credential_broker
         .map(|broker| broker.network_proxy.credential_broker_config_revision())
         .unwrap_or_default();
@@ -628,8 +674,15 @@ async fn capture_snapshot(
     .await?;
     let capture = CapturedSnapshot::parse(shell_type, raw_snapshot.as_bytes())
         .ok_or_else(|| anyhow!("invalid shell snapshot capture"))?;
+    let mut exported_keys = capture.all_export_keys();
+    exported_keys.sort_unstable();
+    exported_keys.dedup();
     let Some(credential_broker) = credential_broker else {
-        return Ok((capture.render_script(shell_environment_policy), None));
+        return Ok((
+            capture.render_script(shell_environment_policy),
+            exported_keys,
+            None,
+        ));
     };
 
     let original_env = std::str::from_utf8(capture.environment)?
@@ -953,6 +1006,7 @@ async fn capture_snapshot(
         .collect();
     Ok((
         snapshot,
+        exported_keys,
         Some(SnapshotCredentials {
             network_proxy: credential_broker.network_proxy.clone(),
             broker_config_revision,

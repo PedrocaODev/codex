@@ -144,7 +144,11 @@ impl ClientLaunchEnvironment {
         &self.values
     }
 
-    fn matches_selected(&self, name: &str) -> bool {
+    pub fn selected_patterns(&self) -> &[EnvironmentVariablePattern] {
+        &self.selected_patterns
+    }
+
+    pub fn matches_selected(&self, name: &str) -> bool {
         matches_any(name, &self.selected_patterns)
     }
 }
