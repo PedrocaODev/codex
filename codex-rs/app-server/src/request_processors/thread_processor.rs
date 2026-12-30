@@ -1227,8 +1227,9 @@ impl ThreadRequestProcessor {
         &self,
         request_id: &ConnectionRequestId,
         params: ThreadShellCommandParams,
+        allow_local_client_environment: bool,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        self.thread_shell_command_inner(request_id, params)
+        self.thread_shell_command_inner(request_id, params, allow_local_client_environment)
             .await
             .map(|response| Some(response.into()))
     }
@@ -2900,12 +2901,19 @@ impl ThreadRequestProcessor {
         &self,
         request_id: &ConnectionRequestId,
         params: ThreadShellCommandParams,
+        allow_local_client_environment: bool,
     ) -> Result<ThreadShellCommandResponse, JSONRPCErrorError> {
         let ThreadShellCommandParams {
             thread_id,
             command,
             timeout_ms,
+            client_environment,
         } = params;
+        let validated_client_environment =
+            crate::client_environment::validate_turn_client_environment_ingress(
+                client_environment,
+                allow_local_client_environment,
+            )?;
         let command = command.trim().to_string();
         if command.is_empty() {
             return Err(invalid_request("command must not be empty"));
@@ -2941,6 +2949,9 @@ impl ThreadRequestProcessor {
             Op::RunUserShellCommand {
                 command,
                 timeout_ms,
+                client_launch_environment: validated_client_environment.map(
+                    crate::client_environment::ValidatedTurnClientEnvironment::into_client_launch_environment,
+                ),
             },
         )
         .await

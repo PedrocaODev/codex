@@ -57,6 +57,7 @@ pub(crate) async fn execute_user_shell_command(
     turn_context: Arc<TurnContext>,
     command: String,
     timeout_ms: Option<u64>,
+    client_launch_environment: Option<ClientLaunchEnvironment>,
     cancellation_token: CancellationToken,
     mode: UserShellCommandMode,
 ) {
@@ -109,8 +110,7 @@ pub(crate) async fn execute_user_shell_command(
         .as_ref()
         .map_or(&[][..], |snapshot| snapshot.exported_keys());
     let shell_environment_policy = turn_environment.shell_environment_policy();
-    let client_env = turn_context
-        .client_launch_environment
+    let client_env = client_launch_environment
         .as_ref()
         .filter(|env| !env.is_empty_selection());
     let mut exec_env_map = create_env_with_client_env(

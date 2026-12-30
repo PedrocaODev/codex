@@ -83,6 +83,7 @@ use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::ThreadSampleCancelResponse;
 use codex_app_server_protocol::ThreadSearchCancelResponse;
 use codex_app_server_protocol::ThreadSearchParams;
+use codex_app_server_protocol::TurnClientEnvironment;
 use codex_app_server_protocol::UserVerificationCancelResponse;
 use codex_app_server_protocol::experimental_required_message;
 use codex_arg0::Arg0DispatchPaths;
@@ -126,11 +127,43 @@ use crate::turn_admission::TurnAdmission;
 
 const CONNECTION_RPC_DRAIN_TIMEOUT: Duration = Duration::from_secs(/*secs*/ 30);
 
-fn deserialize_client_request(request: JSONRPCRequest) -> Result<ClientRequest, JSONRPCErrorError> {
+fn deserialize_client_request(
+    mut request: JSONRPCRequest,
+) -> Result<ClientRequest, JSONRPCErrorError> {
     reject_obsolete_request_fields(&request)?;
 
-    ClientRequest::try_from(request)
-        .map_err(|err| invalid_request(format!("Invalid request: {err}")))
+    let raw_client_environment = if matches!(
+        request.method.as_str(),
+        "turn/start" | "thread/shellCommand"
+    ) {
+        request
+            .params
+            .as_mut()
+            .and_then(serde_json::Value::as_object_mut)
+            .and_then(|params| params.remove("clientEnvironment"))
+    } else {
+        None
+    };
+
+    let mut client_request = ClientRequest::try_from(request)
+        .map_err(|err| invalid_request(format!("Invalid request: {err}")))?;
+
+    if let Some(raw_client_environment) = raw_client_environment {
+        let client_environment =
+            serde_json::from_value::<Option<TurnClientEnvironment>>(raw_client_environment)
+                .map_err(|_| invalid_request("Invalid request: invalid `clientEnvironment`"))?;
+        match &mut client_request {
+            ClientRequest::TurnStart { params, .. } => {
+                params.client_environment = client_environment;
+            }
+            ClientRequest::ThreadShellCommand { params, .. } => {
+                params.client_environment = client_environment;
+            }
+            _ => {}
+        }
+    }
+
+    Ok(client_request)
 }
 
 fn reject_obsolete_request_fields(request: &JSONRPCRequest) -> Result<(), JSONRPCErrorError> {
@@ -1063,7 +1096,7 @@ impl MessageProcessor {
     async fn dispatch_initialized_client_request(
         self: &Arc<Self>,
         connection_request_id: ConnectionRequestId,
-        codex_request: ClientRequest,
+        mut codex_request: ClientRequest,
         session: Arc<ConnectionSessionState>,
         request_context: RequestContext,
     ) -> Result<(), JSONRPCErrorError> {
@@ -1080,7 +1113,7 @@ impl MessageProcessor {
         self.initialize_processor.track_initialized_request(
             connection_id,
             connection_request_id.request_id.clone(),
-            &codex_request,
+            &mut codex_request,
         );
 
         let (turn_admission, recheck_turn_admission) = match &codex_request {
@@ -1787,7 +1820,11 @@ impl MessageProcessor {
             }
             ClientRequest::ThreadShellCommand { params, .. } => {
                 self.thread_processor
-                    .thread_shell_command(&request_id, params)
+                    .thread_shell_command(
+                        &request_id,
+                        params,
+                        request_context.allows_local_client_environment(),
+                    )
                     .await
             }
             ClientRequest::ThreadApproveGuardianDeniedAction { params, .. } => {

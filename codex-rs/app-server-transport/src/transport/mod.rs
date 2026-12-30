@@ -23,6 +23,21 @@ use tracing::warn;
 /// plenty for an interactive CLI.
 pub const CHANNEL_CAPACITY: usize = 128;
 
+/// Returns `false` for WebSocket transport events that log raw upgrade
+/// headers, close reasons, messages, or reversible frame hex dumps.
+pub fn is_safe_transport_log_metadata(metadata: &tracing::Metadata<'_>) -> bool {
+    !matches!(
+        (*metadata.level(), metadata.target()),
+        (tracing::Level::DEBUG, "tungstenite::protocol")
+            | (
+                tracing::Level::TRACE,
+                "tungstenite::handshake::client"
+                    | "tungstenite::protocol"
+                    | "tungstenite::protocol::frame"
+            )
+    )
+}
+
 mod remote_control;
 mod stdio;
 mod unix_socket;
@@ -586,6 +601,106 @@ mod tests {
                 },
                 "emittedAtMs": 1_234,
             })
+        );
+    }
+
+    #[test]
+    fn is_safe_transport_log_metadata_filters_sensitive_tungstenite_targets() {
+        use std::sync::Arc;
+        use std::sync::Mutex;
+
+        struct RecordingSubscriber {
+            decisions: Arc<Mutex<Vec<(tracing::Level, String, bool)>>>,
+        }
+
+        impl tracing::Subscriber for RecordingSubscriber {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                self.decisions.lock().expect("decisions lock").push((
+                    *metadata.level(),
+                    metadata.target().to_string(),
+                    crate::is_safe_transport_log_metadata(metadata),
+                ));
+                false
+            }
+
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+
+            fn event(&self, _event: &tracing::Event<'_>) {}
+
+            fn enter(&self, _span: &tracing::span::Id) {}
+
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        let decisions = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = RecordingSubscriber {
+            decisions: Arc::clone(&decisions),
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::debug!(target: "tungstenite::protocol", "blocked protocol debug");
+            tracing::trace!(target: "tungstenite::handshake::client", "blocked handshake trace");
+            tracing::trace!(target: "tungstenite::protocol", "blocked protocol trace");
+            tracing::trace!(target: "tungstenite::protocol::frame", "blocked frame trace");
+            tracing::info!(target: "tungstenite::protocol", "allowed protocol info");
+            tracing::debug!(target: "tungstenite::handshake::client", "allowed handshake debug");
+            tracing::debug!(target: "tungstenite::protocol::frame", "allowed frame debug");
+            tracing::trace!(target: "codex_app_server", "allowed app-server trace");
+            tracing::debug!(target: "codex_app_server_transport", "allowed transport debug");
+        });
+
+        let recorded = decisions.lock().expect("decisions lock").clone();
+        assert_eq!(
+            recorded,
+            vec![
+                (
+                    tracing::Level::DEBUG,
+                    "tungstenite::protocol".to_string(),
+                    false
+                ),
+                (
+                    tracing::Level::TRACE,
+                    "tungstenite::handshake::client".to_string(),
+                    false
+                ),
+                (
+                    tracing::Level::TRACE,
+                    "tungstenite::protocol".to_string(),
+                    false
+                ),
+                (
+                    tracing::Level::TRACE,
+                    "tungstenite::protocol::frame".to_string(),
+                    false
+                ),
+                (
+                    tracing::Level::INFO,
+                    "tungstenite::protocol".to_string(),
+                    true
+                ),
+                (
+                    tracing::Level::DEBUG,
+                    "tungstenite::handshake::client".to_string(),
+                    true
+                ),
+                (
+                    tracing::Level::DEBUG,
+                    "tungstenite::protocol::frame".to_string(),
+                    true
+                ),
+                (tracing::Level::TRACE, "codex_app_server".to_string(), true),
+                (
+                    tracing::Level::DEBUG,
+                    "codex_app_server_transport".to_string(),
+                    true
+                ),
+            ]
         );
     }
 }

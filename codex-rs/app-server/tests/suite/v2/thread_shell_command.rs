@@ -29,6 +29,7 @@ use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::ThreadStartResponse;
 use codex_app_server_protocol::ThreadStatus;
 use codex_app_server_protocol::ThreadTurnsListParams;
+use codex_app_server_protocol::TurnClientEnvironment;
 use codex_app_server_protocol::TurnCompletedNotification;
 use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::TurnStartResponse;
@@ -81,6 +82,7 @@ async fn thread_shell_command_history_responses_exclude_persisted_command_execut
                 thread_id: thread.id.clone(),
                 command: shell_command,
                 timeout_ms: None,
+                client_environment: None,
             },
         })
         .await?;
@@ -195,6 +197,7 @@ async fn thread_shell_command_returns_error_when_local_environment_is_disabled()
             thread_id: thread.id,
             command: "pwd".to_string(),
             timeout_ms: None,
+            client_environment: None,
         })
         .await?;
     let error = mcp
@@ -308,6 +311,7 @@ async fn check_thread_shell_command_in_active_turn(timeout_ms: Option<i64>) -> R
                 thread_id: thread.id.clone(),
                 command: shell_command,
                 timeout_ms,
+                client_environment: None,
             },
         })
         .await?;
@@ -533,6 +537,198 @@ async fn thread_shell_command_rejects_invalid_timeouts_before_execution() -> Res
             .all(|method| { method != "turn/started" && method != "item/started" })
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn thread_shell_command_applies_client_environment_without_persisting_history() -> Result<()>
+{
+    use std::collections::BTreeMap;
+
+    let tmp = TempDir::new()?;
+    let codex_home = tmp.path().join("codex_home");
+    std::fs::create_dir(&codex_home)?;
+
+    let server = create_mock_responses_server_sequence(vec![]).await;
+    MockResponsesConfig::new(&server.uri()).write(&codex_home)?;
+
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.as_path())
+        .without_auto_env()
+        .with_env_overrides(&[
+            ("CODEX_SHELL_CMD_INJECTED_TEST", None),
+            ("CODEX_SHELL_CMD_OVERRIDE_TEST", Some("server-old-val")),
+            ("CODEX_SHELL_CMD_ABSENT_TEST", Some("server-leaked-val")),
+        ])
+        .build_initialized()
+        .await?;
+
+    let ThreadStartResponse { thread, .. } = mcp
+        .request(|request_id| ClientRequest::ThreadStart {
+            request_id,
+            params: ThreadStartParams {
+                history_mode: Some(ThreadHistoryMode::Legacy),
+                ..Default::default()
+            },
+        })
+        .await?;
+
+    let inspect_command = current_shell_env_inspection_command();
+
+    // 1. Enabled clientEnvironment: injects new var, overrides daemon var, and deletes
+    //    matched var explicitly absent from `values`.
+    let _: ThreadShellCommandResponse = mcp
+        .request(|request_id| ClientRequest::ThreadShellCommand {
+            request_id,
+            params: ThreadShellCommandParams {
+                thread_id: thread.id.clone(),
+                command: inspect_command.clone(),
+                timeout_ms: None,
+                client_environment: Some(TurnClientEnvironment {
+                    patterns: vec!["CODEX_SHELL_CMD_*".to_string()],
+                    values: BTreeMap::from([
+                        (
+                            "CODEX_SHELL_CMD_INJECTED_TEST".to_string(),
+                            "client-secret-injected".to_string(),
+                        ),
+                        (
+                            "CODEX_SHELL_CMD_OVERRIDE_TEST".to_string(),
+                            "client-secret-override".to_string(),
+                        ),
+                    ]),
+                }),
+            },
+        })
+        .await?;
+
+    let completed = wait_for_command_execution_completed(&mut mcp, /*expected_id*/ None).await?;
+    let ThreadItemPayload::CommandExecution {
+        status,
+        exit_code,
+        aggregated_output,
+        ..
+    } = completed.item.payload
+    else {
+        unreachable!("helper returns command execution item");
+    };
+    assert_eq!(status, CommandExecutionStatus::Completed);
+    assert_eq!(exit_code, Some(0));
+    assert_eq!(
+        aggregated_output
+            .as_deref()
+            .map(|out| out.trim_end_matches(['\r', '\n'])),
+        Some("INJ=client-secret-injected|OVR=client-secret-override|ABS=")
+    );
+    timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_notification_message("turn/completed"),
+    )
+    .await??;
+
+    // 2. Omitted clientEnvironment: uses server environment without leaking prior command env.
+    let _: ThreadShellCommandResponse = mcp
+        .request(|request_id| ClientRequest::ThreadShellCommand {
+            request_id,
+            params: ThreadShellCommandParams {
+                thread_id: thread.id.clone(),
+                command: inspect_command,
+                timeout_ms: None,
+                client_environment: None,
+            },
+        })
+        .await?;
+
+    let completed = wait_for_command_execution_completed(&mut mcp, /*expected_id*/ None).await?;
+    let ThreadItemPayload::CommandExecution {
+        status,
+        exit_code,
+        aggregated_output,
+        ..
+    } = completed.item.payload
+    else {
+        unreachable!("helper returns command execution item");
+    };
+    assert_eq!(status, CommandExecutionStatus::Completed);
+    assert_eq!(exit_code, Some(0));
+    assert_eq!(
+        aggregated_output
+            .as_deref()
+            .map(|out| out.trim_end_matches(['\r', '\n'])),
+        Some("INJ=|OVR=server-old-val|ABS=server-leaked-val")
+    );
+    timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_notification_message("turn/completed"),
+    )
+    .await??;
+
+    // 3. No clientEnvironment values or shell commands persisted in thread history.
+    let thread_read: ThreadReadResponse = mcp
+        .request(|request_id| ClientRequest::ThreadRead {
+            request_id,
+            params: ThreadReadParams {
+                thread_id: thread.id.clone(),
+                include_turns: true,
+            },
+        })
+        .await?;
+    for turn in &thread_read.thread.turns {
+        assert_no_command_executions(&turn.items, "thread/read");
+    }
+    let thread_read_json = serde_json::to_string(&thread_read)?;
+    assert!(!thread_read_json.contains("client-secret-injected"));
+    assert!(!thread_read_json.contains("client-secret-override"));
+
+    let turns_page: TurnsPage = mcp
+        .request(|request_id| ClientRequest::ThreadTurnsList {
+            request_id,
+            params: ThreadTurnsListParams {
+                thread_id: thread.id.clone(),
+                defer_images: false,
+                cursor: None,
+                limit: None,
+                sort_direction: Some(SortDirection::Asc),
+                items_view: None,
+            },
+        })
+        .await?;
+    for turn in &turns_page.data {
+        assert_no_command_executions(&turn.items, "thread/turns/list");
+    }
+    let turns_page_json = serde_json::to_string(&turns_page)?;
+    assert!(!turns_page_json.contains("client-secret-injected"));
+    assert!(!turns_page_json.contains("client-secret-override"));
+
+    let thread_fork: ThreadForkResponse = mcp
+        .request(|request_id| ClientRequest::ThreadFork {
+            request_id,
+            params: ThreadForkParams {
+                thread_id: thread.id,
+                ..Default::default()
+            },
+        })
+        .await?;
+    for turn in &thread_fork.thread.turns {
+        assert_no_command_executions(&turn.items, "thread/fork");
+    }
+    let thread_fork_json = serde_json::to_string(&thread_fork)?;
+    assert!(!thread_fork_json.contains("client-secret-injected"));
+    assert!(!thread_fork_json.contains("client-secret-override"));
+
+    Ok(())
+}
+
+fn current_shell_env_inspection_command() -> String {
+    match default_user_shell().name() {
+        "powershell" => {
+            "Write-Output \"INJ=$($env:CODEX_SHELL_CMD_INJECTED_TEST)|OVR=$($env:CODEX_SHELL_CMD_OVERRIDE_TEST)|ABS=$($env:CODEX_SHELL_CMD_ABSENT_TEST)\""
+                .to_string()
+        }
+        "cmd" => {
+            "echo INJ=%CODEX_SHELL_CMD_INJECTED_TEST%^|OVR=%CODEX_SHELL_CMD_OVERRIDE_TEST%^|ABS=%CODEX_SHELL_CMD_ABSENT_TEST%"
+                .to_string()
+        }
+        _ => "printf 'INJ=%s|OVR=%s|ABS=%s\\n' \"${CODEX_SHELL_CMD_INJECTED_TEST:-}\" \"${CODEX_SHELL_CMD_OVERRIDE_TEST:-}\" \"${CODEX_SHELL_CMD_ABSENT_TEST:-}\"".to_string(),
+    }
 }
 
 fn current_shell_slow_command() -> Result<(String, String)> {

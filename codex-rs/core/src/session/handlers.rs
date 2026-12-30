@@ -48,6 +48,7 @@ use codex_protocol::protocol::ReviewRequest;
 use codex_protocol::protocol::ThreadMemoryMode;
 use codex_protocol::protocol::TurnAbortReason;
 use codex_protocol::protocol::WarningEvent;
+use codex_protocol::shell_environment::ClientLaunchEnvironment;
 use codex_thread_store::PersistContext;
 
 use crate::context_manager::is_instruction_turn_boundary;
@@ -205,6 +206,7 @@ pub async fn run_user_shell_command(
     sub_id: String,
     command: String,
     timeout_ms: Option<u64>,
+    client_launch_environment: Option<ClientLaunchEnvironment>,
 ) {
     if let Some((turn_context, cancellation_token)) =
         sess.active_turn_context_and_cancellation_token().await
@@ -216,6 +218,7 @@ pub async fn run_user_shell_command(
                 turn_context,
                 command,
                 timeout_ms,
+                client_launch_environment,
                 cancellation_token,
                 UserShellCommandMode::ActiveTurnAuxiliary,
             )
@@ -238,6 +241,7 @@ pub async fn run_user_shell_command(
                 ctx,
                 command,
                 timeout_ms,
+                client_launch_environment,
                 cancellation,
                 UserShellCommandMode::StandaloneTurn,
             )
@@ -1110,8 +1114,16 @@ pub(super) async fn submission_loop(
                 Op::RunUserShellCommand {
                     command,
                     timeout_ms,
+                    client_launch_environment,
                 } => {
-                    run_user_shell_command(&sess, sub.id.clone(), command, timeout_ms).await;
+                    run_user_shell_command(
+                        &sess,
+                        sub.id.clone(),
+                        command,
+                        timeout_ms,
+                        client_launch_environment,
+                    )
+                    .await;
                     false
                 }
                 Op::ResolveElicitation {

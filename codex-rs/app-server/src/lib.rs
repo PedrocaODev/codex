@@ -791,6 +791,9 @@ pub async fn run_main_with_transport_options(
         .with(feedback_metadata_layer)
         .with(log_db_layer)
         .with(otel_layers)
+        .with(tracing_subscriber::filter::filter_fn(
+            codex_app_server_transport::is_safe_transport_log_metadata,
+        ))
         .try_init();
     if let Some(error) = state_db.diagnostic_logs_error() {
         tracing::warn!(
