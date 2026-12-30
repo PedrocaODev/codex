@@ -67,11 +67,53 @@ fn safe_to_log(metadata: &tracing::Metadata<'_>) -> bool {
 #[path = "startup_orchestration_tests.rs"]
 mod tests;
 
+pub(crate) fn resolve_explicit_remote_endpoint_for_startup(
+    codex_home: &Path,
+    explicit_remote_endpoint: Option<RemoteAppServerEndpoint>,
+) -> std::io::Result<(Option<RemoteAppServerEndpoint>, Option<AbsolutePathBuf>)> {
+    match explicit_remote_endpoint {
+        Some(RemoteAppServerEndpoint::UnixSocket { socket_path }) => {
+            let is_default = codex_app_server_client::app_server_control_socket_path(codex_home)
+                .is_ok_and(|default_socket| default_socket == socket_path);
+            if is_default && !socket_path.as_path().try_exists()? {
+                // An explicit attachment requires the server to be present. Do not
+                // classify a missing daemon as remote during its restart window.
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "the requested app-server socket is not available",
+                ));
+            }
+            let resolved = codex_app_server_client::resolve_client_environment_endpoint(
+                RemoteAppServerEndpoint::UnixSocket { socket_path },
+            );
+            let explicit_local_daemon = match &resolved.endpoint {
+                RemoteAppServerEndpoint::UnixSocket { socket_path }
+                    if is_default && resolved.verified_local_daemon =>
+                {
+                    Some(socket_path.clone())
+                }
+                _ => None,
+            };
+            Ok((Some(resolved.endpoint), explicit_local_daemon))
+        }
+        other => Ok((other, None)),
+    }
+}
+
+pub(crate) fn resolve_local_daemon_socket_for_connection(
+    socket_path: AbsolutePathBuf,
+) -> AbsolutePathBuf {
+    codex_app_server_client::verified_local_daemon_socket(socket_path.as_path())
+        .ok()
+        .flatten()
+        .unwrap_or(socket_path)
+}
+
 pub(super) async fn run_main_inner(
     mut cli: Cli,
     arg0_paths: Arg0DispatchPaths,
     loader_overrides: LoaderOverrides,
-    mut explicit_remote_endpoint: Option<RemoteAppServerEndpoint>,
+    explicit_remote_endpoint: Option<RemoteAppServerEndpoint>,
     motion_ready: impl std::future::Future<Output = std::io::Result<crate::motion::MotionMode>>,
 ) -> std::io::Result<AppExitInfo> {
     cli.cloud
@@ -178,30 +220,8 @@ pub(super) async fn run_main_inner(
 
     // A bound socket at the default path may be an SSH forward. Keep a verified
     // endpoint so replacing the advertised alias cannot redirect local config.
-    let explicit_local_daemon_socket = match &explicit_remote_endpoint {
-        Some(RemoteAppServerEndpoint::UnixSocket { socket_path })
-            if codex_app_server_client::app_server_control_socket_path(&codex_home)
-                .is_ok_and(|default_socket| default_socket == *socket_path) =>
-        {
-            // An explicit attachment requires the server to be present. Do not
-            // classify a missing daemon as remote during its restart window.
-            if !socket_path.as_path().try_exists()? {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "the requested app-server socket is not available",
-                ));
-            }
-            codex_app_server_client::verified_local_daemon_socket(socket_path.as_path())
-                .ok()
-                .flatten()
-        }
-        _ => None,
-    };
-    if let Some(socket_path) = &explicit_local_daemon_socket {
-        explicit_remote_endpoint = Some(RemoteAppServerEndpoint::UnixSocket {
-            socket_path: socket_path.clone(),
-        });
-    }
+    let (explicit_remote_endpoint, explicit_local_daemon_socket) =
+        resolve_explicit_remote_endpoint_for_startup(&codex_home, explicit_remote_endpoint)?;
 
     let mut launch_loader_overrides = loader_overrides.clone();
     if let Some(profile_v2) = cli.config_profile_v2.as_ref() {
@@ -525,6 +545,7 @@ pub(super) async fn run_main_inner(
         startup_draft
             .run_until(maybe_probe_default_daemon_socket(&codex_home))
             .await?
+            .map(resolve_local_daemon_socket_for_connection)
     } else {
         explicit_local_daemon_socket
     };
@@ -838,7 +859,9 @@ pub(super) async fn run_main_inner(
             managed_daemon = output.backend.is_some();
             app_server_target = AppServerTarget::LocalDaemon {
                 endpoint: RemoteAppServerEndpoint::UnixSocket {
-                    socket_path: AbsolutePathBuf::from_absolute_path_checked(&output.socket_path)?,
+                    socket_path: resolve_local_daemon_socket_for_connection(
+                        AbsolutePathBuf::from_absolute_path_checked(&output.socket_path)?,
+                    ),
                 },
                 allow_embedded_fallback: false,
             };

@@ -56,6 +56,7 @@ pub(super) async fn reconnect(
     task_tools: ThreadToolTransport,
     presentation: ReconnectPresentation,
     model_provider_override: Option<String>,
+    client_environment: Option<Arc<codex_app_server_protocol::TurnClientEnvironment>>,
 ) -> Result<Reconnected> {
     if matches!(target, AppServerTarget::Cloud) {
         color_eyre::eyre::bail!("Reopen Codex to reconnect the cloud backend.");
@@ -97,10 +98,12 @@ pub(super) async fn reconnect(
             let mut session = AppServerSession::new(backend_id, client, mode)
                 .with_local_codex_home(&config.codex_home)
                 .with_remote_cwd_override(remote_cwd.clone())
-                .with_client_environment(crate::capture_turn_client_environment(
-                    &config.config_layer_stack,
-                    &target,
-                ))
+                .with_client_environment(
+                    client_environment
+                        .as_ref()
+                        .filter(|_| target.allows_client_environment())
+                        .map(Arc::clone),
+                )
                 .with_thread_tool_transport(task_tools.clone());
             session.model_provider_override = model_provider_override.clone();
             stage = "loading session settings";
@@ -242,6 +245,7 @@ impl App {
             session.thread_tool_transport(),
             self.reconnect.presentation,
             session.model_provider_override.clone(),
+            session.client_environment_arc(),
         );
         with_network_policy(session, attempt)
     }

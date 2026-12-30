@@ -946,12 +946,16 @@ fn capture_exec_client_environment(
     layers: &codex_config::ConfigLayerStack,
 ) -> Option<codex_app_server_protocol::TurnClientEnvironment> {
     let patterns = codex_config::forward_client_env_patterns(layers);
-    codex_config::capture_process_client_environment(&patterns).map(|captured| {
-        codex_app_server_protocol::TurnClientEnvironment {
+    codex_config::capture_client_environment_from_os(
+        &patterns,
+        codex_arg0::launch_environment_vars_os,
+    )
+    .map(
+        |captured| codex_app_server_protocol::TurnClientEnvironment {
             patterns: captured.patterns,
             values: captured.values,
-        }
-    })
+        },
+    )
 }
 
 #[allow(clippy::print_stderr)]

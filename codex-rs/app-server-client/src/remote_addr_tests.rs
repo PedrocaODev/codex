@@ -104,3 +104,37 @@ fn read_remote_auth_token_from_env_var_rejects_empty_values() {
     .expect_err("empty env vars should be rejected");
     assert!(err.to_string().contains("is empty"));
 }
+
+#[cfg(unix)]
+#[test]
+fn resolve_client_environment_endpoint_rejects_websocket_and_unverified_unix_socket()
+-> color_eyre::Result<()> {
+    let ws = RemoteAppServerEndpoint::WebSocket {
+        websocket_url: "ws://127.0.0.1:4500/".to_string(),
+        auth_token: None,
+    };
+    assert_eq!(
+        resolve_client_environment_endpoint(ws.clone()),
+        ResolvedClientEndpoint {
+            endpoint: ws.clone(),
+            verified_local_daemon: false,
+        }
+    );
+    assert!(!is_verified_local_daemon_endpoint(&ws));
+
+    let temp_dir = TempDir::new()?;
+    let raw_socket_path = temp_dir.path().join("raw.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&raw_socket_path)?;
+    let raw_unix = RemoteAppServerEndpoint::UnixSocket {
+        socket_path: AbsolutePathBuf::from_absolute_path(&raw_socket_path)?,
+    };
+    assert_eq!(
+        resolve_client_environment_endpoint(raw_unix.clone()),
+        ResolvedClientEndpoint {
+            endpoint: raw_unix.clone(),
+            verified_local_daemon: false,
+        }
+    );
+    assert!(!is_verified_local_daemon_endpoint(&raw_unix));
+    Ok(())
+}
