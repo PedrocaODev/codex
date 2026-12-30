@@ -478,23 +478,30 @@ done
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     if proxy.is_none()
-        && let Some(env_policy) = params.env_policy.as_ref()
+        && let Some(request) = params.shell_snapshot.as_ref()
+        && !request.client_env_patterns.is_empty()
     {
-        let exclude_patterns: Vec<EnvironmentVariablePattern> = env_policy
-            .exclude
+        let client_env_patterns: Vec<EnvironmentVariablePattern> = request
+            .client_env_patterns
             .iter()
             .map(|pattern| EnvironmentVariablePattern::new_case_insensitive(pattern))
             .collect();
         for key in params.env.keys() {
-            let is_set = if cfg!(windows) {
-                env_policy
-                    .r#set
-                    .keys()
-                    .any(|set_key| set_key.eq_ignore_ascii_case(key))
-            } else {
-                env_policy.r#set.contains_key(key)
-            };
-            if !is_set && exclude_patterns.iter().any(|pattern| pattern.matches(key)) {
+            let is_set = params.env_policy.as_ref().is_some_and(|env_policy| {
+                if cfg!(windows) {
+                    env_policy
+                        .r#set
+                        .keys()
+                        .any(|set_key| set_key.eq_ignore_ascii_case(key))
+                } else {
+                    env_policy.r#set.contains_key(key)
+                }
+            });
+            if !is_set
+                && client_env_patterns
+                    .iter()
+                    .any(|pattern| pattern.matches(key))
+            {
                 command.env_remove(key);
             }
         }

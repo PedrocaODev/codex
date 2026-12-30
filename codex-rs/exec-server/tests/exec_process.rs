@@ -343,6 +343,7 @@ async fn shell_snapshot_v2_filters_profile_exports_and_stays_in_memory(
                         name: if posix_shell { "sh" } else { shell_name }.to_string(),
                         path: shell_path.to_string(),
                     },
+                    client_env_patterns: Vec::new(),
                 }),
                 env: HashMap::new(),
                 tty,
@@ -453,6 +454,7 @@ async fn exec_metadata_overrides_policy_and_cached_snapshot(
                         name: "bash".into(),
                         path: "/bin/bash".into(),
                     },
+                    client_env_patterns: Vec::new(),
                 }),
                 env: HashMap::from([
                     ("CODEX_THREAD_ID".into(), "overlay-thread".into()),
@@ -817,6 +819,7 @@ async fn shell_snapshot_v2_remote_managed_proxy_uses_prepared_execution_context(
                         name: shell_name.to_string(),
                         path: shell_path.clone(),
                     },
+                    client_env_patterns: Vec::new(),
                 }),
                 env,
                 tty: false,
@@ -1038,6 +1041,7 @@ async fn shell_snapshot_v2_capture_failure_falls_back_and_retries(
                 name: shell_name.to_string(),
                 path: shell_path.to_string(),
             },
+            client_env_patterns: Vec::new(),
         }),
         env: HashMap::new(),
         tty,
@@ -1373,7 +1377,11 @@ async fn remote_process_can_read_its_helper_and_generated_ca_with_restricted_rea
             cwd,
             shell_snapshot: Some(ShellSnapshotRequest {
                 scope_id: "restricted-ca".to_string(),
-                shell: ShellInfo { name: "bash".to_string(), path: "/bin/bash".to_string() },
+                shell: ShellInfo {
+                    name: "bash".to_string(),
+                    path: "/bin/bash".to_string(),
+                },
+                client_env_patterns: Vec::new(),
             }),
             env_policy: /*env_policy*/ None,
             env: HashMap::from([

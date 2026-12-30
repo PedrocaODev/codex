@@ -6,8 +6,10 @@ use codex_exec_server::FileSystemSandboxContext;
 use codex_exec_server::ShellInfo;
 use codex_exec_server::ShellSnapshotRequest;
 use codex_features::Feature;
+use codex_protocol::config_types::EnvironmentVariablePattern;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::sandbox::SandboxOverride;
+use codex_protocol::shell_environment::ClientLaunchEnvironment;
 use codex_sandboxing::SandboxManager;
 use codex_sandboxing::SandboxablePreference;
 use codex_tools::ToolName;
@@ -16,7 +18,7 @@ use uuid::Uuid;
 
 use super::UnifiedExecContext;
 use super::process_manager::apply_unified_exec_env;
-use super::process_manager::exec_env_policy_from_shell_policy;
+use super::process_manager::exec_env_policy_from_shell_policy_with_selected_patterns;
 use crate::config::NetworkProxySpec;
 use crate::exec_env::CODEX_THREAD_ID_ENV_VAR;
 use crate::exec_env::inject_apply_patch_env;
@@ -24,6 +26,7 @@ use crate::exec_env::inject_permission_profile_env;
 use crate::exec_env::inject_session_env;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
+use crate::shell::Shell;
 use crate::shell::ShellType;
 use crate::tools::handlers::unified_exec::preparation::PreparedExecCommand;
 use crate::tools::sandboxing::executor_windows_sandbox_selection;
@@ -65,6 +68,9 @@ impl Session {
         }
 
         let environments = step_context.environments.clone();
+        let selected_client_env_patterns = prewarm_selected_client_env_patterns(
+            step_context.turn.client_launch_environment.as_ref(),
+        );
         let session = Arc::clone(self);
         Some(AbortOnDropHandle::new(tokio::spawn(async move {
             for environment in environments.turn_environments() {
@@ -134,20 +140,20 @@ impl Session {
                     // speculative work through tool approvals or exec-policy bypass.
                     argv: shell.derive_exec_args("", /*use_login_shell*/ true),
                     cwd: environment.cwd().clone(),
-                    env_policy: Some(exec_env_policy_from_shell_policy(
+                    env_policy: Some(exec_env_policy_from_shell_policy_with_selected_patterns(
                         environment.shell_environment_policy(),
+                        &selected_client_env_patterns,
                     )),
-                    shell_snapshot: Some(ShellSnapshotRequest {
-                        scope_id: format!(
+                    shell_snapshot: Some(build_shell_snapshot_request(
+                        format!(
                             "{}:{}",
                             session.thread_id(),
                             environment.selection.environment_id
                         ),
-                        shell: ShellInfo {
-                            name: shell.name().to_string(),
-                            path: shell.shell_path.to_string_lossy().into_owned(),
-                        },
-                    }),
+                        shell,
+                        environment.environment().is_remote(),
+                        &selected_client_env_patterns,
+                    )),
                     env,
                     tty: false,
                     pipe_stdin: false,
@@ -184,15 +190,238 @@ pub(super) fn shell_snapshot_request(
     }
 
     let shell = &request.resolved.shell.shell;
-    Some(ShellSnapshotRequest {
-        scope_id: format!(
+    let selected_client_env_patterns = prewarm_selected_client_env_patterns(
+        context.step_context.turn.client_launch_environment.as_ref(),
+    );
+    Some(build_shell_snapshot_request(
+        format!(
             "{}:{}",
             context.session.thread_id(),
             request.turn_environment.selection.environment_id
         ),
+        shell,
+        request.turn_environment.environment().is_remote(),
+        &selected_client_env_patterns,
+    ))
+}
+
+fn build_shell_snapshot_request(
+    scope_id: String,
+    shell: &Shell,
+    environment_is_remote: bool,
+    selected_client_env_patterns: &[EnvironmentVariablePattern],
+) -> ShellSnapshotRequest {
+    let client_env_patterns = if environment_is_remote {
+        Vec::new()
+    } else {
+        selected_client_env_patterns
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    };
+    ShellSnapshotRequest {
+        scope_id,
         shell: ShellInfo {
             name: shell.name().to_string(),
             path: shell.shell_path.to_string_lossy().into_owned(),
         },
-    })
+        client_env_patterns,
+    }
+}
+
+fn prewarm_selected_client_env_patterns(
+    client_env: Option<&ClientLaunchEnvironment>,
+) -> Vec<EnvironmentVariablePattern> {
+    client_env
+        .filter(|env| !env.is_empty_selection())
+        .map(|env| env.selected_patterns().to_vec())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::unified_exec::process_manager::exec_env_policy_from_shell_policy_with_client_env;
+    use codex_protocol::config_types::ShellEnvironmentPolicy;
+    use codex_protocol::config_types::ShellEnvironmentPolicyInherit;
+    use pretty_assertions::assert_eq;
+
+    #[test]
+    fn prewarm_env_policy_matches_execution_policy_without_capturing_client_values() {
+        let shell_policy = ShellEnvironmentPolicy {
+            inherit: ShellEnvironmentPolicyInherit::All,
+            ignore_default_excludes: false,
+            exclude: vec![EnvironmentVariablePattern::new_case_insensitive(
+                "LOCAL_EXCL",
+            )],
+            r#set: HashMap::from([("EXPLICIT_SET".to_string(), "1".to_string())]),
+            include_only: vec![EnvironmentVariablePattern::new_case_insensitive("PATH")],
+            ..Default::default()
+        };
+
+        // Disabled forwarding: `None`
+        let none_patterns = prewarm_selected_client_env_patterns(/*client_env*/ None);
+        assert!(none_patterns.is_empty());
+        assert_eq!(
+            exec_env_policy_from_shell_policy_with_selected_patterns(&shell_policy, &none_patterns),
+            exec_env_policy_from_shell_policy_with_client_env(
+                &shell_policy,
+                /*client_env*/ None
+            )
+        );
+
+        // Disabled forwarding: empty selection
+        let empty_client_env = ClientLaunchEnvironment::default();
+        let empty_patterns = prewarm_selected_client_env_patterns(Some(&empty_client_env));
+        assert!(empty_patterns.is_empty());
+        assert_eq!(
+            exec_env_policy_from_shell_policy_with_selected_patterns(
+                &shell_policy,
+                &empty_patterns
+            ),
+            exec_env_policy_from_shell_policy_with_client_env(
+                &shell_policy,
+                Some(&empty_client_env)
+            )
+        );
+
+        // Enabled forwarding: exact + glob patterns with sensitive client values
+        let secret_a = "super-secret-token-a";
+        let secret_b = "super-secret-token-b";
+        let client_env = ClientLaunchEnvironment::new(
+            vec![
+                EnvironmentVariablePattern::new_case_insensitive("EXAMPLE_CONTEXT_ID"),
+                EnvironmentVariablePattern::new_case_insensitive("CTX_*"),
+            ],
+            [
+                ("EXAMPLE_CONTEXT_ID".to_string(), secret_a.to_string()),
+                ("CTX_TOKEN".to_string(), secret_b.to_string()),
+            ],
+        );
+        let selected_patterns = prewarm_selected_client_env_patterns(Some(&client_env));
+        let policy = exec_env_policy_from_shell_policy_with_selected_patterns(
+            &shell_policy,
+            &selected_patterns,
+        );
+        assert_eq!(
+            policy,
+            exec_env_policy_from_shell_policy_with_client_env(&shell_policy, Some(&client_env))
+        );
+
+        let patterns_debug = format!("{selected_patterns:?}");
+        let policy_debug = format!("{policy:?}");
+        assert!(!patterns_debug.contains(secret_a));
+        assert!(!patterns_debug.contains(secret_b));
+        assert!(!policy_debug.contains(secret_a));
+        assert!(!policy_debug.contains(secret_b));
+    }
+
+    #[test]
+    fn build_shell_snapshot_request_shares_local_patterns_and_excludes_remote_and_values() {
+        let shell = Shell {
+            shell_type: ShellType::Bash,
+            shell_path: std::path::PathBuf::from("/bin/bash"),
+        };
+        let scope_id = "thread-1:local".to_string();
+
+        // Disabled forwarding (`None` and empty selection) produces empty `client_env_patterns`.
+        let none_patterns = prewarm_selected_client_env_patterns(/*client_env*/ None);
+        let empty_client_env = ClientLaunchEnvironment::default();
+        let empty_patterns = prewarm_selected_client_env_patterns(Some(&empty_client_env));
+        assert_eq!(
+            build_shell_snapshot_request(
+                scope_id.clone(),
+                &shell,
+                /*environment_is_remote*/ false,
+                &none_patterns,
+            )
+            .client_env_patterns,
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            build_shell_snapshot_request(
+                scope_id.clone(),
+                &shell,
+                /*environment_is_remote*/ false,
+                &empty_patterns,
+            )
+            .client_env_patterns,
+            Vec::<String>::new()
+        );
+
+        let patterns = vec![
+            EnvironmentVariablePattern::new_case_insensitive("EXAMPLE_CONTEXT_ID"),
+            EnvironmentVariablePattern::new_case_insensitive("CTX_*"),
+        ];
+        let secret_a = "client-a-secret-value";
+        let secret_b = "client-b-secret-value";
+        let client_a = ClientLaunchEnvironment::new(
+            patterns.clone(),
+            [
+                ("EXAMPLE_CONTEXT_ID".to_string(), secret_a.to_string()),
+                ("CTX_TOKEN".to_string(), "tok-a".to_string()),
+            ],
+        );
+        let client_b = ClientLaunchEnvironment::new(
+            patterns.clone(),
+            [("EXAMPLE_CONTEXT_ID".to_string(), secret_b.to_string())],
+        );
+        let client_absent = ClientLaunchEnvironment::new(patterns, std::iter::empty());
+
+        let prewarm_request = build_shell_snapshot_request(
+            scope_id.clone(),
+            &shell,
+            /*environment_is_remote*/ false,
+            &prewarm_selected_client_env_patterns(Some(&client_a)),
+        );
+        let exec_a_request = build_shell_snapshot_request(
+            scope_id.clone(),
+            &shell,
+            /*environment_is_remote*/ false,
+            &prewarm_selected_client_env_patterns(Some(&client_a)),
+        );
+        let exec_b_request = build_shell_snapshot_request(
+            scope_id.clone(),
+            &shell,
+            /*environment_is_remote*/ false,
+            &prewarm_selected_client_env_patterns(Some(&client_b)),
+        );
+        let exec_absent_request = build_shell_snapshot_request(
+            scope_id.clone(),
+            &shell,
+            /*environment_is_remote*/ false,
+            &prewarm_selected_client_env_patterns(Some(&client_absent)),
+        );
+
+        assert_eq!(
+            prewarm_request.client_env_patterns,
+            vec!["EXAMPLE_CONTEXT_ID".to_string(), "CTX_*".to_string()]
+        );
+        assert_eq!(prewarm_request, exec_a_request);
+        assert_eq!(prewarm_request, exec_b_request);
+        assert_eq!(prewarm_request, exec_absent_request);
+
+        // Remote environments always omit `client_env_patterns`.
+        let remote_request = build_shell_snapshot_request(
+            scope_id,
+            &shell,
+            /*environment_is_remote*/ true,
+            &prewarm_selected_client_env_patterns(Some(&client_a)),
+        );
+        assert_eq!(remote_request.client_env_patterns, Vec::<String>::new());
+
+        // Zero client values appear in the request or its `Debug` output.
+        for request in [
+            &prewarm_request,
+            &exec_a_request,
+            &exec_b_request,
+            &exec_absent_request,
+            &remote_request,
+        ] {
+            let debug = format!("{request:?}");
+            assert!(!debug.contains(secret_a));
+            assert!(!debug.contains(secret_b));
+            assert!(!debug.contains("tok-a"));
+        }
+    }
 }
