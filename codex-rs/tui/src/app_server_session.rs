@@ -2914,6 +2914,11 @@ impl AppServerSession {
         thread_id: ThreadId,
         command: String,
     ) -> Result<()> {
+        let client_environment = if self.thread_params_mode != ThreadParamsMode::Cloud {
+            self.client_environment.as_deref().cloned()
+        } else {
+            None
+        };
         let request_id = self.next_request_id();
         let _: ThreadShellCommandResponse = self
             .request_handle
@@ -2923,6 +2928,7 @@ impl AppServerSession {
                     thread_id: thread_id.to_string(),
                     command,
                     timeout_ms: None,
+                    client_environment,
                 },
             })
             .await
@@ -6798,6 +6804,76 @@ mod tests {
                 },
             );
             let _ = turn.expect_err("recording response should stop turn start");
+            assert_eq!(sent_params.client_environment, expected_env);
+        }
+    }
+
+    #[tokio::test]
+    async fn thread_shell_command_client_environment_respects_mode_and_configuration() {
+        let env = Arc::new(codex_app_server_protocol::TurnClientEnvironment {
+            patterns: vec!["EXAMPLE_CONTEXT_ID".to_string()],
+            values: [("EXAMPLE_CONTEXT_ID".to_string(), "client-a".to_string())]
+                .into_iter()
+                .collect(),
+        });
+        let explicit_absence = Arc::new(codex_app_server_protocol::TurnClientEnvironment {
+            patterns: vec!["EXAMPLE_CONTEXT_ID".to_string()],
+            values: std::collections::BTreeMap::new(),
+        });
+        let cases = [
+            (
+                ThreadParamsMode::Embedded,
+                Some(Arc::clone(&env)),
+                Some((*env).clone()),
+            ),
+            (ThreadParamsMode::Embedded, None, None),
+            (ThreadParamsMode::Cloud, Some(Arc::clone(&env)), None),
+            (
+                ThreadParamsMode::Remote,
+                Some(Arc::clone(&explicit_absence)),
+                Some((*explicit_absence).clone()),
+            ),
+            (
+                ThreadParamsMode::Cloud,
+                Some(Arc::clone(&explicit_absence)),
+                None,
+            ),
+        ];
+
+        for (mode, configured_env, expected_env) in cases {
+            let (client, mut commands, _events) =
+                codex_app_server_client::CloudClient::channel(/*capacity*/ 1);
+            let mut app_server = AppServerSession::new(
+                crate::backend_id::BackendId::new(),
+                AppServerClient::Cloud(client),
+                mode,
+            )
+            .with_client_environment(configured_env);
+
+            let (result, sent_params) = tokio::join!(
+                app_server.thread_shell_command(ThreadId::new(), "echo hi".to_string()),
+                async {
+                    let command = commands.recv().await.expect("thread shell command");
+                    let codex_app_server_client::CloudOperation::Request(request) =
+                        command.operation
+                    else {
+                        panic!("expected request");
+                    };
+                    let ClientRequest::ThreadShellCommand { params, .. } = *request else {
+                        panic!("expected thread/shellCommand request");
+                    };
+                    command
+                        .response
+                        .send(Ok(Err(JSONRPCErrorError {
+                            code: JSONRPC_INVALID_PARAMS,
+                            data: None,
+                            message: "stop after recording request".to_string(),
+                        })))
+                        .expect("thread shell command should wait for response");
+                    params
+                },
+            );
+            let _ = result.expect_err("recording response should stop thread shell command");
             assert_eq!(sent_params.client_environment, expected_env);
         }
     }

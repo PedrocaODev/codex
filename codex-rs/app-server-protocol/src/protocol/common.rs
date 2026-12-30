@@ -820,6 +820,7 @@ client_request_definitions! {
     },
     ThreadShellCommand => "thread/shellCommand" {
         params: v2::ThreadShellCommandParams,
+        inspect_params: true,
         serialization: thread_id(params.thread_id),
         response: v2::ThreadShellCommandResponse,
     },

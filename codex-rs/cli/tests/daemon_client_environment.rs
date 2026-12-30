@@ -2,21 +2,42 @@
 
 use anyhow::Context;
 use anyhow::Result;
+use anyhow::bail;
 use app_test_support::MockResponsesConfig;
-use app_test_support::TestAppServer;
 use app_test_support::create_command_execution_sse_response;
 use app_test_support::create_final_assistant_message_sse_response;
+use codex_app_server_protocol::CommandExecutionSource;
+use codex_app_server_protocol::CommandExecutionStatus;
+use codex_app_server_protocol::ItemCompletedNotification;
+use codex_app_server_protocol::ThreadItemPayload;
+use codex_app_server_protocol::ThreadShellCommandParams;
+use codex_app_server_protocol::TurnClientEnvironment;
 use core_test_support::responses;
+use futures::SinkExt;
+use futures::StreamExt;
 use pretty_assertions::assert_eq;
 use serde_json::Value;
+use serde_json::json;
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
+use tokio::io::AsyncBufReadExt;
+use tokio::io::AsyncReadExt;
+use tokio::io::BufReader;
+use tokio::net::UnixStream;
+use tokio::process::Child;
 use tokio::process::Command;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::client_async;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
 use wiremock::Mock;
 use wiremock::MockGuard;
 use wiremock::MockServer;
@@ -119,9 +140,11 @@ impl Respond for TurnPromptDispatchResponder {
 
 struct DaemonEnvFixture {
     server_home: TempDir,
+    socket_path: PathBuf,
     endpoint: String,
     codex: PathBuf,
-    server: TestAppServer,
+    child: Option<Child>,
+    stderr_task: Option<JoinHandle<Result<String>>>,
     _requests: MockGuard,
     _model: MockServer,
 }
@@ -147,43 +170,129 @@ impl DaemonEnvFixture {
             .with_extra_config(shell_policy_toml)
             .write(server_home.path())?;
 
-        let server = TestAppServer::builder()
-            .with_program(&codex)
-            .with_codex_home(server_home.path())
-            .with_plugin_startup_tasks()
-            .without_managed_config()
-            .with_args(&["app-server", "--listen", "unix://"])
-            .with_env_overrides(daemon_env_overrides)
-            .build()
-            .await?;
+        let mut cmd = Command::new(&codex);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .current_dir(server_home.path())
+            .env("CODEX_HOME", server_home.path())
+            .env("RUST_LOG", "warn")
+            .env(
+                "CODEX_APP_SERVER_MANAGED_CONFIG_PATH",
+                server_home.path().join("managed_config.toml"),
+            )
+            .env("CODEX_APP_SERVER_DISABLE_MANAGED_CONFIG", "1")
+            .env_remove("CODEX_INTERNAL_ORIGINATOR_OVERRIDE")
+            .env_remove("CODEX_EXEC_SERVER_URL")
+            .env_remove("CODEX_EXEC_SERVER_NOISE_REGISTRY_URL")
+            .env_remove("CODEX_EXEC_SERVER_NOISE_ENVIRONMENT_ID")
+            .env_remove("CODEX_EXEC_SERVER_NOISE_AUTH_TOKEN")
+            .env_remove("CODEX_EXEC_SERVER_NOISE_CHATGPT_ACCOUNT_ID")
+            .args([
+                "-c",
+                "features.tool_suggest=false",
+                "-c",
+                "features.recommended_plugins=false",
+                "app-server",
+                "--listen",
+                "unix://",
+            ])
+            .kill_on_drop(true);
+        for (key, value) in daemon_env_overrides {
+            match value {
+                Some(val) => {
+                    cmd.env(key, val);
+                }
+                None => {
+                    cmd.env_remove(key);
+                }
+            }
+        }
+
+        let mut retries = 0;
+        let mut child = loop {
+            let spawned = cmd.spawn();
+            if !spawned
+                .as_ref()
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::ExecutableFileBusy)
+                || retries == 2
+            {
+                break spawned.context("codex app-server daemon should start")?;
+            }
+            retries += 1;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+
+        let mut stderr = child.stderr.take().context("daemon should have stderr")?;
+        let stderr_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            stderr.read_to_end(&mut buf).await?;
+            Ok(String::from_utf8_lossy(&buf).into_owned())
+        });
 
         let socket_path = codex_app_server::app_server_control_socket_path(server_home.path())?;
         timeout(Duration::from_secs(30), async {
             while !socket_path.as_path().try_exists()? {
+                if let Some(status) = child.try_wait()? {
+                    bail!("daemon exited before opening socket: {status}");
+                }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             anyhow::Ok(())
         })
         .await??;
 
-        let endpoint = format!("unix://{}", socket_path.as_path().display());
+        let socket_path = socket_path.to_path_buf();
+        let endpoint = format!("unix://{}", socket_path.display());
         Ok(Self {
             server_home,
+            socket_path,
             endpoint,
             codex,
-            server,
+            child: Some(child),
+            stderr_task: Some(stderr_task),
             _requests: requests,
             _model: model,
         })
     }
 
-    async fn run_exec(
+    async fn shutdown_and_collect_stderr(&mut self) -> Result<String> {
+        if let Some(mut child) = self.child.take()
+            && child.try_wait()?.is_none()
+        {
+            if let Some(pid) = child.id() {
+                let status = std::process::Command::new("kill")
+                    .args(["-TERM", &pid.to_string()])
+                    .status()
+                    .context("failed to send SIGTERM to daemon")?;
+                anyhow::ensure!(status.success(), "kill -TERM exited with {status}");
+            }
+            let exit_status = timeout(Duration::from_secs(15), child.wait())
+                .await
+                .context("timed out waiting for daemon to exit after SIGTERM")??;
+            anyhow::ensure!(
+                exit_status.success(),
+                "daemon exited with non-zero status: {exit_status}"
+            );
+        }
+
+        if let Some(stderr_task) = self.stderr_task.take() {
+            timeout(Duration::from_secs(15), stderr_task)
+                .await
+                .context("timed out collecting daemon stderr")?
+                .context("daemon stderr collector task panicked")?
+        } else {
+            Ok(String::new())
+        }
+    }
+
+    fn build_exec_command(
         &self,
         client_home: &Path,
         resume_thread_id: Option<&str>,
         prompt: &str,
         env_overrides: &[(&str, Option<&str>)],
-    ) -> Result<ExecTurnResult> {
+    ) -> Command {
         let mut command = Command::new(&self.codex);
         command
             .env("CODEX_HOME", client_home)
@@ -204,6 +313,67 @@ impl DaemonEnvFixture {
             command.args(["resume", thread_id]);
         }
         command.args(["--remote", &self.endpoint, "--json", prompt]);
+        command
+    }
+
+    fn spawn_exec(
+        &self,
+        client_home: &Path,
+        resume_thread_id: Option<&str>,
+        prompt: &str,
+        env_overrides: &[(&str, Option<&str>)],
+    ) -> Result<SpawnedExecTurn> {
+        let mut command =
+            self.build_exec_command(client_home, resume_thread_id, prompt, env_overrides);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().context("failed to spawn codex exec")?;
+        let stdout = child.stdout.take().context("codex exec missing stdout")?;
+        let mut stderr = child.stderr.take().context("codex exec missing stderr")?;
+
+        let (thread_id_tx, thread_id_rx) = oneshot::channel();
+        let stdout_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(stdout).lines();
+            let mut lines = Vec::new();
+            let mut thread_id_tx = Some(thread_id_tx);
+            while let Some(line) = reader.next_line().await? {
+                if thread_id_tx.is_some()
+                    && let Ok(event) = serde_json::from_str::<Value>(&line)
+                    && let Some(thread_id) = event.get("thread_id").and_then(Value::as_str)
+                    && let Some(tx) = thread_id_tx.take()
+                {
+                    let _ = tx.send(thread_id.to_string());
+                }
+                lines.push(line);
+            }
+            Ok(lines)
+        });
+
+        let stderr_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            stderr.read_to_end(&mut buf).await?;
+            Ok(String::from_utf8_lossy(&buf).into_owned())
+        });
+
+        Ok(SpawnedExecTurn {
+            child,
+            stdout_task,
+            stderr_task,
+            thread_id_rx,
+        })
+    }
+
+    async fn run_exec(
+        &self,
+        client_home: &Path,
+        resume_thread_id: Option<&str>,
+        prompt: &str,
+        env_overrides: &[(&str, Option<&str>)],
+    ) -> Result<ExecTurnResult> {
+        let mut command =
+            self.build_exec_command(client_home, resume_thread_id, prompt, env_overrides);
 
         let output = timeout(Duration::from_secs(30), command.output()).await??;
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -213,23 +383,67 @@ impl DaemonEnvFixture {
             String::from_utf8_lossy(&output.stdout)
         );
 
-        let events = String::from_utf8(output.stdout)?
-            .lines()
-            .map(serde_json::from_str::<Value>)
-            .collect::<serde_json::Result<Vec<_>>>()?;
+        parse_exec_turn_result(&String::from_utf8(output.stdout)?, prompt)
+    }
+}
 
-        let thread_id = events
-            .iter()
-            .find_map(|event| event.get("thread_id").and_then(Value::as_str))
-            .context("missing thread_id in exec JSON output")?
-            .to_string();
+struct SpawnedExecTurn {
+    child: Child,
+    stdout_task: JoinHandle<Result<Vec<String>>>,
+    stderr_task: JoinHandle<Result<String>>,
+    thread_id_rx: oneshot::Receiver<String>,
+}
 
+impl SpawnedExecTurn {
+    async fn wait_for_thread_id(&mut self) -> Result<String> {
+        timeout(Duration::from_secs(30), &mut self.thread_id_rx)
+            .await
+            .context("timed out waiting for thread_id from codex exec")?
+            .context("codex exec exited before emitting thread_id")
+    }
+
+    async fn finish(mut self, prompt: &str) -> Result<ExecTurnResult> {
+        let status = timeout(Duration::from_secs(30), self.child.wait())
+            .await
+            .context("timed out waiting for spawned codex exec to exit")??;
+        let lines = timeout(Duration::from_secs(10), self.stdout_task)
+            .await
+            .context("timed out draining spawned codex exec stdout")?
+            .context("stdout task panicked")??;
+        let stderr = timeout(Duration::from_secs(10), self.stderr_task)
+            .await
+            .context("timed out draining spawned codex exec stderr")?
+            .context("stderr task panicked")??;
+        let stdout = lines.join("\n");
         assert!(
-            events.iter().any(|event| event["type"] == "turn.completed"),
-            "missing turn.completed event for {prompt}: {events:?}"
+            status.success(),
+            "spawned codex exec failed (prompt={prompt}):\nstderr:\n{stderr}\nstdout:\n{stdout}"
         );
+        parse_exec_turn_result(&stdout, prompt)
+    }
+}
 
-        let command_output = events.iter().find_map(|event| {
+fn parse_exec_turn_result(stdout: &str, prompt: &str) -> Result<ExecTurnResult> {
+    let events = stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(serde_json::from_str::<Value>)
+        .collect::<serde_json::Result<Vec<_>>>()?;
+
+    let thread_id = events
+        .iter()
+        .find_map(|event| event.get("thread_id").and_then(Value::as_str))
+        .context("missing thread_id in exec JSON output")?
+        .to_string();
+
+    assert!(
+        events.iter().any(|event| event["type"] == "turn.completed"),
+        "missing turn.completed event for {prompt}: {events:?}"
+    );
+
+    let command_outputs: Vec<String> = events
+        .iter()
+        .filter_map(|event| {
             if event["type"] == "item.completed" && event["item"]["type"] == "command_execution" {
                 event["item"]["aggregated_output"]
                     .as_str()
@@ -237,18 +451,226 @@ impl DaemonEnvFixture {
             } else {
                 None
             }
-        });
-
-        Ok(ExecTurnResult {
-            thread_id,
-            command_output,
         })
+        .collect();
+    let command_output = command_outputs.first().cloned();
+
+    Ok(ExecTurnResult {
+        thread_id,
+        command_output,
+        command_outputs,
+    })
+}
+
+struct UnixWsRpcClient {
+    ws: WebSocketStream<UnixStream>,
+    next_id: i64,
+}
+
+impl UnixWsRpcClient {
+    async fn connect_initialized(socket_path: &Path) -> Result<Self> {
+        let ws = timeout(Duration::from_secs(15), async {
+            loop {
+                if let Ok(stream) = UnixStream::connect(socket_path).await
+                    && let Ok((ws, _)) = client_async("ws://localhost/", stream).await
+                {
+                    return ws;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .context("timed out connecting WebSocket client to daemon Unix socket")?;
+
+        let mut client = Self { ws, next_id: 1 };
+        client
+            .request(
+                "initialize",
+                json!({
+                    "clientInfo": {
+                        "name": "daemon-client-environment-test",
+                        "version": "0.1.0",
+                    },
+                    "capabilities": {
+                        "experimentalApi": true,
+                    },
+                }),
+            )
+            .await?;
+        client
+            .ws
+            .send(WsMessage::Text(
+                json!({ "method": "initialized" }).to_string().into(),
+            ))
+            .await?;
+        Ok(client)
     }
+
+    async fn next_json_message(&mut self) -> Result<Value> {
+        timeout(Duration::from_secs(30), async {
+            loop {
+                match self.ws.next().await {
+                    Some(Ok(WsMessage::Text(text))) => {
+                        return serde_json::from_str::<Value>(&text)
+                            .with_context(|| format!("invalid JSON-RPC text frame: {text}"));
+                    }
+                    Some(Ok(WsMessage::Ping(payload))) => {
+                        self.ws.send(WsMessage::Pong(payload)).await?;
+                    }
+                    Some(Ok(WsMessage::Pong(_))) => {}
+                    Some(Ok(WsMessage::Close(frame))) => {
+                        bail!("websocket closed unexpectedly: {frame:?}");
+                    }
+                    Some(Ok(other)) => {
+                        bail!("unexpected websocket message: {other:?}");
+                    }
+                    Some(Err(err)) => return Err(err.into()),
+                    None => bail!("websocket stream ended unexpectedly"),
+                }
+            }
+        })
+        .await
+        .context("timed out reading JSON-RPC message from daemon WebSocket")?
+    }
+
+    async fn send_request(&mut self, method: &str, params: Value) -> Result<i64> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let payload = json!({
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        self.ws
+            .send(WsMessage::Text(payload.to_string().into()))
+            .await?;
+        Ok(id)
+    }
+
+    async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+        let id = self.send_request(method, params).await?;
+        timeout(Duration::from_secs(30), async {
+            loop {
+                let msg = self.next_json_message().await?;
+                if msg.get("id").and_then(Value::as_i64) == Some(id) {
+                    if let Some(error) = msg.get("error") {
+                        bail!("JSON-RPC {method} (id={id}) returned error: {error}");
+                    }
+                    return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+                }
+            }
+        })
+        .await
+        .with_context(|| format!("timed out waiting for JSON-RPC response for {method}"))?
+    }
+
+    async fn resume_thread(&mut self, thread_id: &str) -> Result<()> {
+        self.request("thread/resume", json!({ "threadId": thread_id }))
+            .await?;
+        Ok(())
+    }
+
+    async fn wait_for_turn_completed(&mut self) -> Result<()> {
+        timeout(Duration::from_secs(30), async {
+            loop {
+                let msg = self.next_json_message().await?;
+                if msg.get("method").and_then(Value::as_str) == Some("turn/completed") {
+                    return Ok(());
+                }
+            }
+        })
+        .await
+        .context("timed out waiting for turn/completed notification")?
+    }
+
+    async fn run_shell_command(
+        &mut self,
+        thread_id: &str,
+        command: &str,
+        client_environment: Option<TurnClientEnvironment>,
+        wait_for_turn_completed: bool,
+    ) -> Result<String> {
+        let params = ThreadShellCommandParams {
+            thread_id: thread_id.to_string(),
+            command: command.to_string(),
+            timeout_ms: None,
+            client_environment,
+        };
+        let req_id = self
+            .send_request("thread/shellCommand", serde_json::to_value(params)?)
+            .await?;
+
+        timeout(Duration::from_secs(30), async {
+            let mut got_response = false;
+            let mut command_output: Option<String> = None;
+            let mut got_turn_completed = !wait_for_turn_completed;
+
+            while !got_response || command_output.is_none() || !got_turn_completed {
+                let msg = self.next_json_message().await?;
+                if msg.get("id").and_then(Value::as_i64) == Some(req_id) {
+                    if let Some(error) = msg.get("error") {
+                        bail!("thread/shellCommand (id={req_id}) returned error: {error}");
+                    }
+                    got_response = true;
+                } else if msg.get("method").and_then(Value::as_str) == Some("item/completed") {
+                    let params = msg
+                        .get("params")
+                        .cloned()
+                        .context("item/completed notification missing params")?;
+                    let completed: ItemCompletedNotification = serde_json::from_value(params)
+                        .context("failed to deserialize item/completed notification")?;
+                    if let ThreadItemPayload::CommandExecution {
+                        source: CommandExecutionSource::UserShell,
+                        status,
+                        exit_code,
+                        aggregated_output,
+                        ..
+                    } = completed.item.payload
+                    {
+                        assert_eq!(status, CommandExecutionStatus::Completed);
+                        assert_eq!(exit_code, Some(0));
+                        command_output = Some(aggregated_output.unwrap_or_default());
+                    }
+                } else if wait_for_turn_completed
+                    && command_output.is_some()
+                    && msg.get("method").and_then(Value::as_str) == Some("turn/completed")
+                {
+                    got_turn_completed = true;
+                }
+            }
+
+            command_output.context("missing command output from thread/shellCommand")
+        })
+        .await
+        .context("timed out waiting for thread/shellCommand completion")?
+    }
+
+    async fn close(mut self) -> Result<()> {
+        let _ = self.ws.close(None).await;
+        Ok(())
+    }
+}
+
+fn encode_hex_lower(input: &str) -> String {
+    input
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn encode_hex_upper(input: &str) -> String {
+    input
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect()
 }
 
 struct ExecTurnResult {
     thread_id: String,
     command_output: Option<String>,
+    command_outputs: Vec<String>,
 }
 
 fn write_client_forward_config(client_home: &Path, patterns: Option<&[&str]>) -> Result<()> {
@@ -327,7 +749,7 @@ fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 #[tokio::test]
 async fn shared_daemon_overlapping_turns_and_resume_under_core() -> Result<()> {
     let barrier_dir = TempDir::new()?;
-    let fixture = DaemonEnvFixture::start(
+    let mut fixture = DaemonEnvFixture::start(
         r#"[shell_environment_policy]
 inherit = "core"
 ignore_default_excludes = false
@@ -483,6 +905,7 @@ set = { CTX_POLICY_SET = "policy-wins" }
         .await?;
     assert!(res5.command_output.is_none());
 
+    let daemon_stderr = fixture.shutdown_and_collect_stderr().await?;
     let mut rollout_files = Vec::new();
     collect_files_recursive(
         &fixture.server_home.path().join("sessions"),
@@ -506,11 +929,7 @@ set = { CTX_POLICY_SET = "policy-wins" }
             );
         }
         assert!(
-            fixture
-                .server
-                .wait_for_stderr_line(canary, Duration::from_millis(50))
-                .await
-                .is_err(),
+            !daemon_stderr.contains(canary),
             "daemon stderr logs leaked {canary}"
         );
     }
@@ -646,6 +1065,251 @@ async fn shared_daemon_inherit_all_clears_stale_daemon_and_snapshot_vars() -> Re
             .trim(),
         "EXAMPLE=daemon-stale|CTX_DAEMON=daemon-stale-glob"
     );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_daemon_thread_shell_command_isolates_clients_during_active_turn_and_idle()
+-> Result<()> {
+    let barrier_dir = TempDir::new()?;
+    let ready_path = barrier_dir.path().join("ready");
+    let release_path = barrier_dir.path().join("release");
+    let barrier_script = format!(
+        r#": > '{ready}'
+i=0
+while [ ! -e '{release}' ]; do
+  i=$((i + 1))
+  if [ "$i" -ge 400 ]; then
+    echo "BARRIER_TIMEOUT" >&2
+    exit 1
+  fi
+  sleep 0.05
+done
+printf 'AFTER_B=%s\n' "${{EXAMPLE_CONTEXT_ID-UNSET}}""#,
+        ready = ready_path.display(),
+        release = release_path.display(),
+    );
+
+    let mut fixture = DaemonEnvFixture::start(
+        "[shell_environment_policy]\ninherit = \"all\"\n",
+        &[("EXAMPLE_CONTEXT_ID", Some("daemon"))],
+        vec![("turn-a", barrier_script)],
+    )
+    .await?;
+
+    let client_a_home = TempDir::new()?;
+    write_client_forward_config(client_a_home.path(), Some(&["EXAMPLE_CONTEXT_ID"]))?;
+
+    let mut client_a = fixture.spawn_exec(
+        client_a_home.path(),
+        None,
+        "turn-a",
+        &[("EXAMPLE_CONTEXT_ID", Some("client-a"))],
+    )?;
+
+    let thread_id = client_a.wait_for_thread_id().await?;
+    timeout(Duration::from_secs(30), async {
+        while !ready_path.try_exists()? {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await
+    .context("timed out waiting for Client A barrier ready sentinel")??;
+
+    let mut ws = UnixWsRpcClient::connect_initialized(&fixture.socket_path).await?;
+    ws.resume_thread(&thread_id).await?;
+
+    let probe_cmd = r#"printf 'OUT=%s\n' "${EXAMPLE_CONTEXT_ID-UNSET}""#;
+
+    // While Client A's turn is actively running at the barrier:
+    // 1. Forwarding disabled/omitted -> daemon env
+    let active_none = ws
+        .run_shell_command(
+            &thread_id, probe_cmd, None, /*wait_for_turn_completed*/ false,
+        )
+        .await?;
+    assert_eq!(active_none.trim(), "OUT=daemon");
+
+    // 2. Client B forwards EXAMPLE_CONTEXT_ID=client-b
+    let active_client_b = ws
+        .run_shell_command(
+            &thread_id,
+            probe_cmd,
+            Some(TurnClientEnvironment {
+                patterns: vec!["EXAMPLE_CONTEXT_ID".to_string()],
+                values: BTreeMap::from([(
+                    "EXAMPLE_CONTEXT_ID".to_string(),
+                    "client-b".to_string(),
+                )]),
+            }),
+            /*wait_for_turn_completed*/ false,
+        )
+        .await?;
+    assert_eq!(active_client_b.trim(), "OUT=client-b");
+
+    // 3. Explicit absence for matched pattern -> unset
+    let active_absent = ws
+        .run_shell_command(
+            &thread_id,
+            probe_cmd,
+            Some(TurnClientEnvironment {
+                patterns: vec!["EXAMPLE_CONTEXT_ID".to_string()],
+                values: BTreeMap::new(),
+            }),
+            /*wait_for_turn_completed*/ false,
+        )
+        .await?;
+    assert_eq!(active_absent.trim(), "OUT=UNSET");
+
+    // Release Client A's barrier and confirm Client A's active turn kept its own env.
+    std::fs::write(&release_path, b"release")?;
+    let res_a = client_a.finish("turn-a").await?;
+    assert_eq!(res_a.thread_id, thread_id);
+    assert_eq!(
+        res_a
+            .command_outputs
+            .last()
+            .map(String::as_str)
+            .context("missing command output for Client A active turn")?
+            .trim(),
+        "AFTER_B=client-a"
+    );
+
+    // Synchronize the WebSocket stream past Client A's turn completion before idle checks.
+    ws.wait_for_turn_completed().await?;
+
+    // Now that the thread is idle:
+    // 1. Client A forwards EXAMPLE_CONTEXT_ID=client-a
+    let idle_client_a = ws
+        .run_shell_command(
+            &thread_id,
+            probe_cmd,
+            Some(TurnClientEnvironment {
+                patterns: vec!["EXAMPLE_CONTEXT_ID".to_string()],
+                values: BTreeMap::from([(
+                    "EXAMPLE_CONTEXT_ID".to_string(),
+                    "client-a".to_string(),
+                )]),
+            }),
+            /*wait_for_turn_completed*/ true,
+        )
+        .await?;
+    assert_eq!(idle_client_a.trim(), "OUT=client-a");
+
+    // 2. Forwarding omitted -> daemon env
+    let idle_none = ws
+        .run_shell_command(
+            &thread_id, probe_cmd, None, /*wait_for_turn_completed*/ true,
+        )
+        .await?;
+    assert_eq!(idle_none.trim(), "OUT=daemon");
+
+    // 3. Explicit absence -> unset
+    let idle_absent = ws
+        .run_shell_command(
+            &thread_id,
+            probe_cmd,
+            Some(TurnClientEnvironment {
+                patterns: vec!["EXAMPLE_CONTEXT_ID".to_string()],
+                values: BTreeMap::new(),
+            }),
+            /*wait_for_turn_completed*/ true,
+        )
+        .await?;
+    assert_eq!(idle_absent.trim(), "OUT=UNSET");
+
+    ws.close().await?;
+    fixture.shutdown_and_collect_stderr().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_daemon_trace_logging_redacts_turn_start_and_thread_shell_command_values()
+-> Result<()> {
+    let turn_secret = "turn-trace-secret-canary-987";
+    let shell_secret = "shell-trace-secret-canary-654";
+
+    let mut fixture = DaemonEnvFixture::start(
+        "[shell_environment_policy]\ninherit = \"core\"\n",
+        &[("RUST_LOG", Some("trace"))],
+        vec![],
+    )
+    .await?;
+
+    let client_home = TempDir::new()?;
+    write_client_forward_config(client_home.path(), Some(&["UNPRINTED_TRACE_*"]))?;
+
+    let turn_res = fixture
+        .run_exec(
+            client_home.path(),
+            None,
+            "no-tool-turn",
+            &[("UNPRINTED_TRACE_TURN", Some(turn_secret))],
+        )
+        .await?;
+    assert!(turn_res.command_output.is_none());
+
+    let mut ws = UnixWsRpcClient::connect_initialized(&fixture.socket_path).await?;
+    ws.resume_thread(&turn_res.thread_id).await?;
+    let shell_output = ws
+        .run_shell_command(
+            &turn_res.thread_id,
+            "echo shell-ok",
+            Some(TurnClientEnvironment {
+                patterns: vec!["UNPRINTED_TRACE_*".to_string()],
+                values: BTreeMap::from([(
+                    "UNPRINTED_TRACE_SHELL".to_string(),
+                    shell_secret.to_string(),
+                )]),
+            }),
+            /*wait_for_turn_completed*/ true,
+        )
+        .await?;
+    assert_eq!(shell_output.trim(), "shell-ok");
+    ws.close().await?;
+
+    let daemon_stderr = fixture.shutdown_and_collect_stderr().await?;
+    assert!(
+        !daemon_stderr.trim().is_empty(),
+        "expected non-empty daemon stderr when RUST_LOG=trace is enabled"
+    );
+
+    let mut rollout_files = Vec::new();
+    collect_files_recursive(
+        &fixture.server_home.path().join("sessions"),
+        &mut rollout_files,
+    )?;
+    assert!(
+        !rollout_files.is_empty(),
+        "expected persisted rollout files under daemon_home/sessions"
+    );
+
+    for (secret_label, secret) in [
+        ("turn/start", turn_secret),
+        ("thread/shellCommand", shell_secret),
+    ] {
+        let forbidden = [
+            ("plain", secret.to_string()),
+            ("hex-lower", encode_hex_lower(secret)),
+            ("hex-upper", encode_hex_upper(secret)),
+        ];
+        for (encoding, needle) in &forbidden {
+            assert!(
+                !daemon_stderr.contains(needle),
+                "daemon stderr leaked {secret_label} secret ({encoding})"
+            );
+            for file in &rollout_files {
+                let content = std::fs::read_to_string(file)?;
+                assert!(
+                    !content.contains(needle),
+                    "rollout file {} leaked {secret_label} secret ({encoding})",
+                    file.display()
+                );
+            }
+        }
+    }
 
     Ok(())
 }

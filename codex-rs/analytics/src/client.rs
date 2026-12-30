@@ -651,6 +651,9 @@ impl AnalyticsEventsClient {
         request_id: RequestId,
         request: &ClientRequest,
     ) {
+        if self.queue.is_none() {
+            return;
+        }
         if let ClientRequest::TurnInterrupt { params, .. } = request {
             if params.turn_id.is_empty() {
                 return;
@@ -669,10 +672,14 @@ impl AnalyticsEventsClient {
         ) {
             return;
         }
+        let mut tracked_request = request.clone();
+        if let ClientRequest::TurnStart { params, .. } = &mut tracked_request {
+            params.client_environment = None;
+        }
         self.record_fact(AnalyticsFact::ClientRequest {
             connection_id,
             request_id,
-            request: Box::new(request.clone()),
+            request: Box::new(tracked_request),
         });
     }
 

@@ -906,6 +906,78 @@ fn track_request_only_enqueues_analytics_relevant_requests() {
 }
 
 #[test]
+fn track_request_scrubs_client_environment_on_turn_start() {
+    let (client, mut receiver) = client_with_receiver();
+    let input = vec![codex_app_server_protocol::UserInput::Text {
+        text: "hello".to_string(),
+        text_elements: Vec::new(),
+    }];
+    let request = ClientRequest::TurnStart {
+        request_id: RequestId::Integer(11),
+        params: TurnStartParams {
+            thread_id: "thread-client-env".to_string(),
+            input: input.clone(),
+            client_environment: Some(codex_app_server_protocol::TurnClientEnvironment {
+                patterns: vec!["HERDR_*".to_string()],
+                values: BTreeMap::from([(
+                    "HERDR_SECRET".to_string(),
+                    "do-not-enqueue".to_string(),
+                )]),
+            }),
+            ..Default::default()
+        },
+    };
+
+    client.track_request(/*connection_id*/ 7, RequestId::Integer(11), &request);
+
+    match receiver.try_recv() {
+        Ok(AnalyticsEventsQueueMessage::Fact(fact)) => match *fact {
+            AnalyticsFact::ClientRequest {
+                connection_id,
+                request_id,
+                request: enqueued_request,
+            } => {
+                assert_eq!(connection_id, 7);
+                assert_eq!(request_id, RequestId::Integer(11));
+                match *enqueued_request {
+                    ClientRequest::TurnStart { params, .. } => {
+                        assert_eq!(params.thread_id, "thread-client-env");
+                        assert_eq!(params.input, input);
+                        assert_eq!(params.client_environment, None);
+                    }
+                    other => panic!("expected TurnStart, got {other:?}"),
+                }
+            }
+            _ => panic!("expected ClientRequest fact"),
+        },
+        _ => panic!("expected enqueued TurnStart fact"),
+    }
+}
+
+#[test]
+fn track_request_ignores_thread_shell_command_with_client_environment() {
+    let (client, mut receiver) = client_with_receiver();
+    let request = ClientRequest::ThreadShellCommand {
+        request_id: RequestId::Integer(12),
+        params: codex_app_server_protocol::ThreadShellCommandParams {
+            thread_id: "thread-shell".to_string(),
+            command: "echo hi".to_string(),
+            timeout_ms: None,
+            client_environment: Some(codex_app_server_protocol::TurnClientEnvironment {
+                patterns: vec!["HERDR_*".to_string()],
+                values: BTreeMap::from([(
+                    "HERDR_SECRET".to_string(),
+                    "do-not-enqueue".to_string(),
+                )]),
+            }),
+        },
+    };
+
+    client.track_request(/*connection_id*/ 7, RequestId::Integer(12), &request);
+    assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
+}
+
+#[test]
 fn track_response_only_enqueues_analytics_relevant_responses() {
     let (client, mut receiver) = client_with_receiver();
 

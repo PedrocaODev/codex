@@ -1446,6 +1446,7 @@ fn thread_shell_command_params_round_trip() {
             thread_id: "thr_123".to_string(),
             command: "printf 'hello world\\n'".to_string(),
             timeout_ms,
+            client_environment: None,
         };
 
         let value = serde_json::to_value(&params).expect("serialize thread/shellCommand params");
@@ -1477,6 +1478,7 @@ fn thread_shell_command_params_without_timeout_remain_valid() {
             thread_id: "thr_123".to_string(),
             command: "echo hello".to_string(),
             timeout_ms: None,
+            client_environment: None,
         }
     );
 }
@@ -6227,6 +6229,136 @@ fn turn_start_params_client_environment_debug_redacts_keys_and_values() {
             ]),
         }),
         ..Default::default()
+    };
+
+    let debug_output = format!("{params:?}");
+    assert!(debug_output.contains("patterns_count: 1"));
+    assert!(debug_output.contains("values_count: 2"));
+    assert!(!debug_output.contains("SECRET_PATTERN_"));
+    assert!(!debug_output.contains("SECRET_ENV_KEY"));
+    assert!(!debug_output.contains("OTHER_KEY"));
+    assert!(!debug_output.contains("super-secret-value-1"));
+    assert!(!debug_output.contains("super-secret-value-2"));
+}
+
+#[test]
+fn thread_shell_command_params_client_environment_round_trips_and_omits_when_none() {
+    let with_env: ThreadShellCommandParams = serde_json::from_value(json!({
+        "threadId": "thr_123",
+        "command": "echo hello",
+        "clientEnvironment": {
+            "patterns": ["FOO_*", "BAR"],
+            "values": {
+                "FOO_TOKEN": "secret-val",
+                "BAR": "bar-val"
+            }
+        }
+    }))
+    .expect("params with clientEnvironment should deserialize");
+
+    let expected_env = TurnClientEnvironment {
+        patterns: vec!["FOO_*".to_string(), "BAR".to_string()],
+        values: BTreeMap::from([
+            ("BAR".to_string(), "bar-val".to_string()),
+            ("FOO_TOKEN".to_string(), "secret-val".to_string()),
+        ]),
+    };
+    assert_eq!(with_env.client_environment.as_ref(), Some(&expected_env));
+
+    let serialized_with_env = serde_json::to_value(&with_env).expect("params should serialize");
+    assert_eq!(
+        serialized_with_env.get("clientEnvironment"),
+        Some(&json!({
+            "patterns": ["FOO_*", "BAR"],
+            "values": {
+                "BAR": "bar-val",
+                "FOO_TOKEN": "secret-val"
+            }
+        }))
+    );
+
+    let with_null: ThreadShellCommandParams = serde_json::from_value(json!({
+        "threadId": "thr_123",
+        "command": "echo hello",
+        "clientEnvironment": null,
+    }))
+    .expect("params with null clientEnvironment should deserialize");
+    assert_eq!(with_null.client_environment, None);
+    let serialized_with_null = serde_json::to_value(&with_null).expect("params should serialize");
+    assert_eq!(serialized_with_null.get("clientEnvironment"), None);
+
+    let with_omitted: ThreadShellCommandParams = serde_json::from_value(json!({
+        "threadId": "thr_123",
+        "command": "echo hello",
+    }))
+    .expect("params with omitted clientEnvironment should deserialize");
+    assert_eq!(with_omitted.client_environment, None);
+    let serialized_with_omitted =
+        serde_json::to_value(&with_omitted).expect("params should serialize");
+    assert_eq!(serialized_with_omitted.get("clientEnvironment"), None);
+}
+
+#[test]
+fn thread_shell_command_params_client_environment_experimental_reason() {
+    let with_env: ThreadShellCommandParams = serde_json::from_value(json!({
+        "threadId": "thr_123",
+        "command": "echo hello",
+        "clientEnvironment": {
+            "patterns": ["FOO_*"],
+            "values": {}
+        }
+    }))
+    .expect("params should deserialize");
+    assert_eq!(
+        crate::experimental_api::ExperimentalApi::experimental_reason(&with_env),
+        Some("thread/shellCommand.clientEnvironment")
+    );
+    assert_eq!(
+        crate::experimental_api::ExperimentalApi::experimental_reason(
+            &crate::ClientRequest::ThreadShellCommand {
+                request_id: crate::RequestId::Integer(7),
+                params: with_env,
+            }
+        ),
+        Some("thread/shellCommand.clientEnvironment")
+    );
+
+    let without_env: ThreadShellCommandParams = serde_json::from_value(json!({
+        "threadId": "thr_123",
+        "command": "echo hello",
+    }))
+    .expect("params should deserialize");
+    assert_eq!(
+        crate::experimental_api::ExperimentalApi::experimental_reason(&without_env),
+        None
+    );
+    assert_eq!(
+        crate::experimental_api::ExperimentalApi::experimental_reason(
+            &crate::ClientRequest::ThreadShellCommand {
+                request_id: crate::RequestId::Integer(8),
+                params: without_env,
+            }
+        ),
+        None
+    );
+}
+
+#[test]
+fn thread_shell_command_params_client_environment_debug_redacts_keys_and_values() {
+    let params = ThreadShellCommandParams {
+        thread_id: "thr_123".to_string(),
+        command: "echo hello".to_string(),
+        timeout_ms: None,
+        client_environment: Some(TurnClientEnvironment {
+            patterns: vec!["SECRET_PATTERN_*".to_string()],
+            values: BTreeMap::from([
+                (
+                    "SECRET_ENV_KEY".to_string(),
+                    "super-secret-value-1".to_string(),
+                ),
+                ("OTHER_KEY".to_string(), "super-secret-value-2".to_string()),
+            ]),
+        }),
     };
 
     let debug_output = format!("{params:?}");

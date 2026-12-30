@@ -4,6 +4,7 @@ use codex_features::Feature;
 use codex_protocol::config_types::CollaborationMode;
 use codex_protocol::config_types::ModeKind;
 use codex_protocol::config_types::Settings;
+use codex_protocol::config_types::ShellEnvironmentPolicyInherit;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::permissions::NetworkSandboxPolicy;
 use codex_protocol::protocol::AskForApproval;
@@ -16,6 +17,7 @@ use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::protocol::TurnAbortReason;
 use codex_protocol::protocol::TurnEnvironmentRequests;
 use codex_protocol::protocol::TurnEnvironmentSelection;
+use codex_protocol::shell_environment::ClientLaunchEnvironment;
 use codex_protocol::user_input::UserInput;
 use core_test_support::PathBufExt;
 use core_test_support::PathExt;
@@ -73,6 +75,7 @@ async fn user_shell_cmd_ls_and_cat_in_temp_dir() {
         .submit(Op::RunUserShellCommand {
             command: list_cmd,
             timeout_ms: None,
+            client_launch_environment: None,
         })
         .await
         .unwrap();
@@ -97,6 +100,7 @@ async fn user_shell_cmd_ls_and_cat_in_temp_dir() {
         .submit(Op::RunUserShellCommand {
             command: cat_cmd,
             timeout_ms: None,
+            client_launch_environment: None,
         })
         .await
         .unwrap();
@@ -138,6 +142,7 @@ async fn user_shell_command_without_local_environment_emits_error() -> anyhow::R
         .submit(Op::RunUserShellCommand {
             command: "echo shell".to_string(),
             timeout_ms: None,
+            client_launch_environment: None,
         })
         .await?;
 
@@ -168,6 +173,7 @@ async fn user_shell_cmd_can_be_interrupted() {
         .submit(Op::RunUserShellCommand {
             command: slow_user_shell_command().to_string(),
             timeout_ms: Some(28_800_000),
+            client_launch_environment: None,
         })
         .await
         .unwrap();
@@ -228,6 +234,7 @@ async fn user_shell_command_honors_default_and_extended_deadlines() -> anyhow::R
             .submit(Op::RunUserShellCommand {
                 command: slow_user_shell_command().to_string(),
                 timeout_ms,
+                client_launch_environment: None,
             })
             .await?;
         wait_for_event(&fixture.codex, |event| {
@@ -357,6 +364,7 @@ async fn user_shell_command_does_not_replace_active_turn() -> anyhow::Result<()>
         .submit(Op::RunUserShellCommand {
             command: user_shell_command,
             timeout_ms: None,
+            client_launch_environment: None,
         })
         .await?;
 
@@ -423,6 +431,7 @@ async fn user_shell_command_history_is_persisted_and_shared_with_model() -> anyh
         .submit(Op::RunUserShellCommand {
             command: command.clone(),
             timeout_ms: None,
+            client_launch_environment: None,
         })
         .await?;
 
@@ -511,6 +520,7 @@ async fn user_shell_command_does_not_set_network_sandbox_env_var() -> anyhow::Re
         .submit(Op::RunUserShellCommand {
             command,
             timeout_ms: None,
+            client_launch_environment: None,
         })
         .await?;
 
@@ -554,6 +564,7 @@ async fn user_shell_command_output_is_truncated_in_history() -> anyhow::Result<(
         .submit(Op::RunUserShellCommand {
             command: command.clone(),
             timeout_ms: None,
+            client_launch_environment: None,
         })
         .await?;
 
@@ -658,6 +669,86 @@ async fn user_shell_command_is_truncated_only_once() -> anyhow::Result<()> {
         truncation_headers, 1,
         "exec_command output should carry only one truncation header: {output}"
     );
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn user_shell_command_isolates_caller_client_launch_environment() -> anyhow::Result<()> {
+    const CHILD_MODE_ENV_VAR: &str = "CODEX_TEST_USER_SHELL_SUITE_ENV_CHILD";
+    const FULL_TEST_NAME: &str =
+        "suite::user_shell_cmd::user_shell_command_isolates_caller_client_launch_environment";
+
+    if std::env::var_os(CHILD_MODE_ENV_VAR).is_none() {
+        let output = tokio::process::Command::new(
+            std::env::current_exe().expect("locate current test binary"),
+        )
+        .args(["--exact", FULL_TEST_NAME, "--nocapture"])
+        .env(CHILD_MODE_ENV_VAR, "1")
+        .env("EXAMPLE_CONTEXT_ID", "daemon-val")
+        .output()
+        .await?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "child test `{FULL_TEST_NAME}` failed\nstatus: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status,
+        );
+        return Ok(());
+    }
+
+    let server = start_mock_server().await;
+    let mut builder = test_codex().with_config(|config| {
+        config.permissions.shell_environment_policy.inherit = ShellEnvironmentPolicyInherit::All;
+        config
+            .features
+            .disable(Feature::ShellSnapshot)
+            .expect("test config should allow disabling shell snapshot");
+    });
+    let fixture = builder.build(&server).await?;
+
+    #[cfg(windows)]
+    let command = r#"$val = $env:EXAMPLE_CONTEXT_ID; if ([string]::IsNullOrEmpty($val)) { $val = '__UNSET__' }; [System.Console]::Write($val)"#.to_string();
+    #[cfg(not(windows))]
+    let command = r#"printf '%s' "${EXAMPLE_CONTEXT_ID:-__UNSET__}""#.to_string();
+
+    let client_a = ClientLaunchEnvironment::from_pattern_strings(
+        ["EXAMPLE_CONTEXT_ID"],
+        [("EXAMPLE_CONTEXT_ID".to_string(), "client-a".to_string())],
+    );
+    let client_absent = ClientLaunchEnvironment::from_pattern_strings(
+        ["EXAMPLE_CONTEXT_ID"],
+        std::iter::empty::<(String, String)>(),
+    );
+
+    for (client_env, expected) in [
+        (Some(client_a), "client-a"),
+        (None, "daemon-val"),
+        (Some(client_absent), "__UNSET__"),
+        (None, "daemon-val"),
+    ] {
+        fixture
+            .codex
+            .submit(Op::RunUserShellCommand {
+                command: command.clone(),
+                timeout_ms: None,
+                client_launch_environment: client_env,
+            })
+            .await?;
+
+        let end = wait_for_event_match(&fixture.codex, |ev| match ev {
+            EventMsg::ExecCommandEnd(event) if event.source == ExecCommandSource::UserShell => {
+                Some(event.clone())
+            }
+            _ => None,
+        })
+        .await;
+        assert_eq!(end.exit_code, 0);
+        assert_eq!(end.aggregated_output.trim(), expected);
+
+        let _ = wait_for_event(&fixture.codex, |ev| matches!(ev, EventMsg::TurnComplete(_))).await;
+    }
 
     Ok(())
 }

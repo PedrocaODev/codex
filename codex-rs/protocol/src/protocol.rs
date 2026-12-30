@@ -64,6 +64,7 @@ use crate::parse_command::ParsedCommand;
 use crate::plan_tool::UpdatePlanArgs;
 use crate::request_permissions::RequestPermissionsEvent;
 use crate::response_item_id::OptionalWireItemId;
+use crate::shell_environment::ClientLaunchEnvironment;
 use crate::turn_input::CyberAccessProgram;
 use crate::turn_input::SuspendTurnOutcome;
 use crate::turn_input::TurnInputSubmission;
@@ -927,6 +928,8 @@ pub enum Op {
         command: String,
         /// Maximum execution time in milliseconds. Defaults to one hour.
         timeout_ms: Option<u64>,
+        /// Optional command-scoped client launch environment snapshot.
+        client_launch_environment: Option<ClientLaunchEnvironment>,
     },
 }
 
@@ -7127,5 +7130,40 @@ mod tests {
         );
 
         assert_eq!(info.model_context_window, Some(258_400));
+    }
+
+    #[test]
+    fn run_user_shell_command_op_debug_redacts_command_and_client_launch_environment() {
+        let client_launch_environment =
+            crate::shell_environment::ClientLaunchEnvironment::from_pattern_strings(
+                ["SECRET_PATTERN_*"],
+                [
+                    (
+                        "SECRET_PATTERN_KEY".to_string(),
+                        "super-secret-env-value".to_string(),
+                    ),
+                    (
+                        "OTHER_SECRET_KEY".to_string(),
+                        "other-secret-env-value".to_string(),
+                    ),
+                ],
+            );
+        let op = Op::RunUserShellCommand {
+            command: "echo super-secret-command-arg".to_string(),
+            timeout_ms: Some(12_345),
+            client_launch_environment: Some(client_launch_environment),
+        };
+
+        let debug_output = format!("{op:?}");
+        assert_eq!(
+            debug_output,
+            "RunUserShellCommand { timeout_ms: Some(12345) }"
+        );
+        assert!(!debug_output.contains("super-secret-command-arg"));
+        assert!(!debug_output.contains("SECRET_PATTERN_"));
+        assert!(!debug_output.contains("SECRET_PATTERN_KEY"));
+        assert!(!debug_output.contains("super-secret-env-value"));
+        assert!(!debug_output.contains("OTHER_SECRET_KEY"));
+        assert!(!debug_output.contains("other-secret-env-value"));
     }
 }

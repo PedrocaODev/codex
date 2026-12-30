@@ -1737,6 +1737,7 @@ async fn user_shell_commands_do_not_inherit_managed_network_proxy() -> anyhow::R
         turn_context,
         command,
         /*timeout_ms*/ None,
+        /*client_launch_environment*/ None,
         CancellationToken::new(),
         UserShellCommandMode::StandaloneTurn,
     )
@@ -1772,6 +1773,7 @@ async fn user_shell_commands_remain_login_shells_when_model_login_shells_are_dis
         turn_context,
         command,
         /*timeout_ms*/ None,
+        /*client_launch_environment*/ None,
         CancellationToken::new(),
         UserShellCommandMode::StandaloneTurn,
     )
@@ -11646,6 +11648,7 @@ async fn run_user_shell_command_does_not_set_reference_context_item() {
         "sub-id".to_string(),
         "echo shell".to_string(),
         /*timeout_ms*/ None,
+        /*client_launch_environment*/ None,
     )
     .await;
 
@@ -11666,6 +11669,285 @@ async fn run_user_shell_command_does_not_set_reference_context_item() {
         session.reference_context_item().await.is_none(),
         "standalone shell tasks should not mutate previous context"
     );
+}
+
+fn print_example_context_id_command() -> String {
+    #[cfg(windows)]
+    {
+        r#"$val = $env:EXAMPLE_CONTEXT_ID; if ([string]::IsNullOrEmpty($val)) { $val = '__UNSET__' }; [System.Console]::Write($val)"#.to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        r#"printf '%s' "${EXAMPLE_CONTEXT_ID:-__UNSET__}""#.to_string()
+    }
+}
+
+async fn run_in_child_process_with_daemon_env(
+    child_mode_env_var: &str,
+    full_test_name: &str,
+    daemon_env_key: &str,
+    daemon_env_val: &str,
+) -> bool {
+    if std::env::var_os(child_mode_env_var).is_some() {
+        return false;
+    }
+
+    let output =
+        tokio::process::Command::new(std::env::current_exe().expect("locate current test binary"))
+            .args(["--exact", full_test_name, "--nocapture"])
+            .env(child_mode_env_var, "1")
+            .env(daemon_env_key, daemon_env_val)
+            .output()
+            .await
+            .expect("run inherited-environment child test process");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "child test `{full_test_name}` failed\nstatus: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status,
+    );
+    true
+}
+
+async fn wait_for_user_shell_end_output(rx: &async_channel::Receiver<Event>) -> String {
+    let deadline = StdDuration::from_secs(15);
+    let start = std::time::Instant::now();
+    loop {
+        let remaining = deadline.saturating_sub(start.elapsed());
+        let evt = tokio::time::timeout(remaining, rx.recv())
+            .await
+            .expect("timeout waiting for user shell ExecCommandEnd")
+            .expect("event channel open");
+        if let EventMsg::ExecCommandEnd(end) = evt.msg
+            && end.source == codex_protocol::protocol::ExecCommandSource::UserShell
+        {
+            assert_eq!(end.exit_code, 0, "user shell command failed: {end:?}");
+            return end.aggregated_output.trim().to_string();
+        }
+    }
+}
+
+async fn wait_for_turn_complete_event(rx: &async_channel::Receiver<Event>) {
+    let deadline = StdDuration::from_secs(15);
+    let start = std::time::Instant::now();
+    loop {
+        let remaining = deadline.saturating_sub(start.elapsed());
+        let evt = tokio::time::timeout(remaining, rx.recv())
+            .await
+            .expect("timeout waiting for TurnComplete")
+            .expect("event channel open");
+        if matches!(evt.msg, EventMsg::TurnComplete(_)) {
+            return;
+        }
+    }
+}
+
+#[tokio::test]
+async fn run_user_shell_command_active_turn_isolates_caller_client_launch_environment() {
+    if run_in_child_process_with_daemon_env(
+        "CODEX_TEST_USER_SHELL_ACTIVE_TURN_ENV_CHILD",
+        "session::tests::run_user_shell_command_active_turn_isolates_caller_client_launch_environment",
+        "EXAMPLE_CONTEXT_ID",
+        "daemon",
+    )
+    .await
+    {
+        return;
+    }
+
+    let (session, mut turn_context, rx) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::from_api_key("Test API Key"),
+        Vec::new(),
+        |config| {
+            config.permissions.shell_environment_policy.inherit =
+                codex_protocol::config_types::ShellEnvironmentPolicyInherit::All;
+        },
+    )
+    .await;
+
+    let client_a = codex_protocol::shell_environment::ClientLaunchEnvironment::from_pattern_strings(
+        ["EXAMPLE_CONTEXT_ID"],
+        [("EXAMPLE_CONTEXT_ID".to_string(), "client-a".to_string())],
+    );
+    let client_b = codex_protocol::shell_environment::ClientLaunchEnvironment::from_pattern_strings(
+        ["EXAMPLE_CONTEXT_ID"],
+        [("EXAMPLE_CONTEXT_ID".to_string(), "client-b".to_string())],
+    );
+    let client_absent =
+        codex_protocol::shell_environment::ClientLaunchEnvironment::from_pattern_strings(
+            ["EXAMPLE_CONTEXT_ID"],
+            std::iter::empty::<(String, String)>(),
+        );
+
+    Arc::get_mut(&mut turn_context)
+        .expect("unique turn context")
+        .client_launch_environment = Some(client_a.clone());
+
+    session.prepare_turn_replacement().await;
+    session
+        .start_command(
+            Arc::clone(&turn_context),
+            TurnKind::Regular,
+            "test.active_turn",
+            |_, _, cancellation_token| async move {
+                cancellation_token.cancelled().await;
+                Ok(())
+            },
+        )
+        .await;
+
+    let deadline = StdDuration::from_secs(15);
+    let start = std::time::Instant::now();
+    loop {
+        let remaining = deadline.saturating_sub(start.elapsed());
+        let evt = tokio::time::timeout(remaining, rx.recv())
+            .await
+            .expect("timeout waiting for TurnStarted")
+            .expect("event channel open");
+        if matches!(evt.msg, EventMsg::TurnStarted(_)) {
+            break;
+        }
+    }
+
+    // 1) Auxiliary command with None sees daemon env, NOT Client A's active-turn env.
+    handlers::run_user_shell_command(
+        &session,
+        "sub-aux-none".to_string(),
+        print_example_context_id_command(),
+        /*timeout_ms*/ None,
+        /*client_launch_environment*/ None,
+    )
+    .await;
+    assert_eq!(wait_for_user_shell_end_output(&rx).await, "daemon");
+
+    // 2) Auxiliary command with Client B sees client-b, without mutating Client A's turn.
+    handlers::run_user_shell_command(
+        &session,
+        "sub-aux-b".to_string(),
+        print_example_context_id_command(),
+        /*timeout_ms*/ None,
+        Some(client_b),
+    )
+    .await;
+    assert_eq!(wait_for_user_shell_end_output(&rx).await, "client-b");
+
+    // 3) Auxiliary command with explicit absence clears daemon value under inherit="all".
+    handlers::run_user_shell_command(
+        &session,
+        "sub-aux-absent".to_string(),
+        print_example_context_id_command(),
+        /*timeout_ms*/ None,
+        Some(client_absent),
+    )
+    .await;
+    assert_eq!(wait_for_user_shell_end_output(&rx).await, "__UNSET__");
+
+    // Active turn's client_launch_environment remains Client A untouched.
+    assert_eq!(
+        turn_context.client_launch_environment,
+        Some(client_a.clone())
+    );
+    let active_turn_env = {
+        let active = session.active_turn.lock().await;
+        active
+            .as_ref()
+            .and_then(ActiveTurn::running)
+            .expect("active turn should still be running")
+            .turn_context
+            .client_launch_environment
+            .clone()
+    };
+    assert_eq!(active_turn_env, Some(client_a));
+
+    session.abort_turn(TurnAbortReason::Interrupted).await;
+}
+
+#[tokio::test]
+async fn run_user_shell_command_standalone_turn_isolates_caller_client_launch_environment() {
+    if run_in_child_process_with_daemon_env(
+        "CODEX_TEST_USER_SHELL_STANDALONE_ENV_CHILD",
+        "session::tests::run_user_shell_command_standalone_turn_isolates_caller_client_launch_environment",
+        "EXAMPLE_CONTEXT_ID",
+        "daemon",
+    )
+    .await
+    {
+        return;
+    }
+
+    let (session, _turn_context, rx) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::from_api_key("Test API Key"),
+        Vec::new(),
+        |config| {
+            config.permissions.shell_environment_policy.inherit =
+                codex_protocol::config_types::ShellEnvironmentPolicyInherit::All;
+        },
+    )
+    .await;
+
+    let client_a = codex_protocol::shell_environment::ClientLaunchEnvironment::from_pattern_strings(
+        ["EXAMPLE_CONTEXT_ID"],
+        [("EXAMPLE_CONTEXT_ID".to_string(), "client-a".to_string())],
+    );
+    let client_absent =
+        codex_protocol::shell_environment::ClientLaunchEnvironment::from_pattern_strings(
+            ["EXAMPLE_CONTEXT_ID"],
+            std::iter::empty::<(String, String)>(),
+        );
+
+    // 1) Standalone command with Client A sees client-a.
+    handlers::run_user_shell_command(
+        &session,
+        "sub-standalone-a".to_string(),
+        print_example_context_id_command(),
+        /*timeout_ms*/ None,
+        Some(client_a),
+    )
+    .await;
+    assert_eq!(wait_for_user_shell_end_output(&rx).await, "client-a");
+    wait_for_turn_complete_event(&rx).await;
+
+    // 2) Subsequent standalone command with None sees daemon (no leak from Client A).
+    handlers::run_user_shell_command(
+        &session,
+        "sub-standalone-none".to_string(),
+        print_example_context_id_command(),
+        /*timeout_ms*/ None,
+        /*client_launch_environment*/ None,
+    )
+    .await;
+    assert_eq!(wait_for_user_shell_end_output(&rx).await, "daemon");
+    wait_for_turn_complete_event(&rx).await;
+
+    // 3) Standalone command with explicit absence clears daemon value.
+    handlers::run_user_shell_command(
+        &session,
+        "sub-standalone-absent".to_string(),
+        print_example_context_id_command(),
+        /*timeout_ms*/ None,
+        Some(client_absent),
+    )
+    .await;
+    assert_eq!(wait_for_user_shell_end_output(&rx).await, "__UNSET__");
+    wait_for_turn_complete_event(&rx).await;
+
+    // 4) Subsequent standalone command with None sees daemon again, and turn defaults remain None.
+    handlers::run_user_shell_command(
+        &session,
+        "sub-standalone-none-after-absent".to_string(),
+        print_example_context_id_command(),
+        /*timeout_ms*/ None,
+        /*client_launch_environment*/ None,
+    )
+    .await;
+    assert_eq!(wait_for_user_shell_end_output(&rx).await, "daemon");
+    wait_for_turn_complete_event(&rx).await;
+
+    let default_turn = session
+        .new_turn_with_default_settings("sub-default-check".to_string(), Default::default())
+        .await;
+    assert_eq!(default_turn.client_launch_environment, None);
 }
 
 #[tokio::test]

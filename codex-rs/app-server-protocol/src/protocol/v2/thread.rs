@@ -13,6 +13,7 @@ use super::ThreadSectionAppearance;
 use super::ThreadSource;
 use super::ThreadTurnMetadataPage;
 use super::Turn;
+use super::TurnClientEnvironment;
 use super::TurnEnvironmentParams;
 use super::TurnError;
 use super::TurnItemsView;
@@ -1311,7 +1312,7 @@ pub struct ThreadCompactStartParams {
 #[ts(export_to = "v2/")]
 pub struct ThreadCompactStartResponse {}
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS, ExperimentalApi)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ThreadShellCommandParams {
@@ -1327,6 +1328,12 @@ pub struct ThreadShellCommandParams {
     #[ts(type = "number | null")]
     #[ts(optional = nullable)]
     pub timeout_ms: Option<i64>,
+    /// Optional local client launch environment snapshot for this shell command.
+    /// Only accepted on local app-server transports (stdio, local unix socket, in-process).
+    #[experimental("thread/shellCommand.clientEnvironment")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub client_environment: Option<TurnClientEnvironment>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
