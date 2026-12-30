@@ -540,6 +540,11 @@ pub struct ShellSnapshotRequest {
     pub scope_id: String,
     /// Executor-native shell used to capture and restore the snapshot.
     pub shell: ShellInfo,
+    /// Case-insensitive glob patterns for client-supplied environment variables
+    /// stripped from snapshot capture so cached state stays independent of
+    /// per-client values. Contains pattern names only, never values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_env_patterns: Vec<String>,
 }
 
 /// Optional JSON-RPC error data for a rejected `process/start`.
@@ -1433,6 +1438,7 @@ mod tests {
     use super::ProcessId;
     use super::ProcessSandboxType;
     use super::ShellInfo;
+    use super::ShellSnapshotRequest;
     use super::WireFsOpenParams;
     use super::WireFsReadFileParams;
     use codex_file_system::FileSystemSandboxContext;
@@ -2287,6 +2293,46 @@ mod tests {
         assert_eq!(
             (unknown.sandbox_type, unsandboxed.sandbox_type),
             (None, Some(ProcessSandboxType::None))
+        );
+    }
+
+    #[test]
+    fn shell_snapshot_request_omits_empty_client_env_patterns_and_accepts_legacy() {
+        let legacy: ShellSnapshotRequest = serde_json::from_value(serde_json::json!({
+            "scopeId": "scope-1",
+            "shell": { "name": "bash", "path": "/bin/bash" },
+        }))
+        .expect("legacy shell snapshot request should deserialize");
+        assert_eq!(
+            legacy,
+            ShellSnapshotRequest {
+                scope_id: "scope-1".to_string(),
+                shell: ShellInfo {
+                    name: "bash".to_string(),
+                    path: "/bin/bash".to_string(),
+                },
+                client_env_patterns: Vec::new(),
+            }
+        );
+
+        let serialized_empty =
+            serde_json::to_value(&legacy).expect("empty client_env_patterns should serialize");
+        assert!(serialized_empty.get("clientEnvPatterns").is_none());
+
+        let with_patterns = ShellSnapshotRequest {
+            client_env_patterns: vec!["EXAMPLE_CONTEXT_ID".to_string(), "CTX_*".to_string()],
+            ..legacy
+        };
+        let serialized_with_patterns = serde_json::to_value(&with_patterns)
+            .expect("non-empty client_env_patterns should serialize");
+        assert_eq!(
+            serialized_with_patterns.get("clientEnvPatterns"),
+            Some(&serde_json::json!(["EXAMPLE_CONTEXT_ID", "CTX_*"]))
+        );
+        assert_eq!(
+            serde_json::from_value::<ShellSnapshotRequest>(serialized_with_patterns)
+                .expect("round-trip with client_env_patterns should deserialize"),
+            with_patterns
         );
     }
 }

@@ -67,6 +67,7 @@ async fn snapshot_failure_retries_are_bounded_and_single_flight(
                 name: "bash".to_string(),
                 path: "/bin/bash".to_string(),
             },
+            client_env_patterns: Vec::new(),
         }),
         tty: false,
         pipe_stdin: false,
@@ -526,6 +527,11 @@ async fn snapshot_capture_excludes_client_env_across_shared_scope_turns() -> any
                         name: "bash".to_string(),
                         path: "/bin/bash".to_string(),
                     },
+                    client_env_patterns: vec![
+                        "EXAMPLE_CONTEXT_ID".to_string(),
+                        "LANG".to_string(),
+                        "NO_COLOR".to_string(),
+                    ],
                 }),
                 tty: false,
                 pipe_stdin: false,
@@ -669,6 +675,7 @@ async fn snapshot_capture_preserves_codex_version_when_forwarding_disabled() -> 
                             name: shell_name.to_string(),
                             path: shell_path.to_string(),
                         },
+                        client_env_patterns: Vec::new(),
                     }),
                     tty: false,
                     pipe_stdin: false,
@@ -767,6 +774,166 @@ async fn snapshot_capture_preserves_codex_version_when_forwarding_disabled() -> 
 }
 
 #[tokio::test]
+async fn snapshot_capture_preserves_excluded_runtime_env_when_forwarding_disabled()
+-> anyhow::Result<()> {
+    let home = tempfile::TempDir::new()?;
+    let startup_script = concat!(
+        "export COLOR_AT_STARTUP=\"${NO_COLOR:-missing}\"\n",
+        "export DERIVED_FROM_VERSION=\"${CODEX_VERSION:-missing}\"\n",
+    );
+    std::fs::write(home.path().join(".bash_profile"), startup_script)?;
+    let mut shells = vec![("bash", "/bin/bash")];
+    if std::path::Path::new("/bin/zsh").exists() {
+        std::fs::write(home.path().join(".zshrc"), startup_script)?;
+        shells.push(("zsh", "/bin/zsh"));
+    }
+
+    let metrics = MetricsClient::new(
+        MetricsConfig::in_memory(
+            "test",
+            "codex-exec-server",
+            env!("CARGO_PKG_VERSION"),
+            InMemoryMetricExporter::default(),
+        )
+        .with_runtime_reader(),
+    )?;
+    let telemetry = ExecServerTelemetry::new(metrics);
+    let credential_brokers = codex_network_proxy::RemoteCredentialBrokerCache::default();
+
+    for (shell_name, shell_path) in shells {
+        for prewarm_first in [false, true] {
+            let cache = ShellSnapshotCache::default();
+            let make_params = |script: &str| -> anyhow::Result<ExecParams> {
+                Ok(ExecParams {
+                    metadata: Default::default(),
+                    process_id: ProcessId::from("v2-excluded-runtime-env"),
+                    argv: vec![
+                        shell_path.to_string(),
+                        "-lc".to_string(),
+                        script.to_string(),
+                    ],
+                    cwd: codex_utils_path_uri::PathUri::from_host_native_path(home.path())?,
+                    env: HashMap::from([
+                        (
+                            "HOME".to_string(),
+                            home.path().to_string_lossy().into_owned(),
+                        ),
+                        ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+                        ("NO_COLOR".to_string(), "1".to_string()),
+                        ("CODEX_VERSION".to_string(), "0.0.0".to_string()),
+                    ]),
+                    env_policy: Some(ExecEnvPolicy {
+                        inherit: ShellEnvironmentPolicyInherit::All,
+                        ignore_default_excludes: true,
+                        exclude: vec!["NO_COLOR".to_string(), "CODEX_VERSION".to_string()],
+                        r#set: HashMap::new(),
+                        include_only: Vec::new(),
+                    }),
+                    shell_snapshot: Some(ShellSnapshotRequest {
+                        scope_id: format!("excluded-runtime-scope-{shell_name}-{prewarm_first}"),
+                        shell: ShellInfo {
+                            name: shell_name.to_string(),
+                            path: shell_path.to_string(),
+                        },
+                        client_env_patterns: Vec::new(),
+                    }),
+                    tty: false,
+                    pipe_stdin: false,
+                    arg0: None,
+                    sandbox: None,
+                    enforce_managed_network: false,
+                    managed_network: None,
+                    network_proxy: None,
+                })
+            };
+
+            if prewarm_first {
+                let prewarm_params = make_params("")?;
+                let (mut prewarm_prepared, _) = prepare_exec_request_with_telemetry(
+                    &prewarm_params,
+                    prewarm_params.env.clone(),
+                    /*runtime_paths*/ None,
+                    /*network_policy_decider*/ None,
+                    /*network_policy_audit_observer*/ None,
+                    &credential_brokers,
+                    &ProcessTelemetry::default(),
+                )
+                .await
+                .expect("prepare prewarm");
+                let snapshot_file = cache
+                    .prepare(
+                        &prewarm_params,
+                        &mut prewarm_prepared,
+                        /*proxy*/ None,
+                        &telemetry,
+                        CapturePurpose::Prewarm,
+                        &credential_brokers,
+                    )
+                    .await
+                    .expect("prewarm snapshot");
+                drop(snapshot_file);
+            }
+
+            let exec_params = make_params(
+                "printf '%s|%s|%s|%s' \"${NO_COLOR:-missing}\" \"${COLOR_AT_STARTUP:-missing}\" \"${CODEX_VERSION:-missing}\" \"${DERIVED_FROM_VERSION:-missing}\"",
+            )?;
+            let (mut prepared, _) = prepare_exec_request_with_telemetry(
+                &exec_params,
+                exec_params.env.clone(),
+                /*runtime_paths*/ None,
+                /*network_policy_decider*/ None,
+                /*network_policy_audit_observer*/ None,
+                &credential_brokers,
+                &ProcessTelemetry::default(),
+            )
+            .await
+            .expect("prepare execution");
+            let snapshot_file = cache
+                .prepare(
+                    &exec_params,
+                    &mut prepared,
+                    /*proxy*/ None,
+                    &telemetry,
+                    CapturePurpose::Execution,
+                    &credential_brokers,
+                )
+                .await
+                .expect("capture snapshot");
+            let request = prepared.into_command_request().expect("shell command");
+            let mut command = std::process::Command::new(&request.command[0]);
+            command
+                .args(&request.command[1..])
+                .env_clear()
+                .envs(&request.env);
+            #[cfg(unix)]
+            if let Some(file) = &snapshot_file {
+                use std::os::fd::AsRawFd;
+                use std::os::unix::process::CommandExt;
+                let fd = file.as_raw_fd();
+                // SAFETY: `snapshot_file` stays alive until after `output()`.
+                unsafe {
+                    command.pre_exec(move || {
+                        if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+            }
+            let output = command.output()?;
+            drop(snapshot_file);
+            anyhow::ensure!(output.status.success(), "command failed: {output:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                "1|1|0.0.0|0.0.0",
+                "shell={shell_name} prewarm_first={prewarm_first}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn snapshot_prewarm_and_replay_share_cache_across_clients_and_absences() -> anyhow::Result<()>
 {
     let home = tempfile::TempDir::new()?;
@@ -778,6 +945,7 @@ async fn snapshot_prewarm_and_replay_share_cache_across_clients_and_absences() -
             "export EXAMPLE_CONTEXT_ID=rc-stale\n",
             "export DERIVED_FROM_CTX=\"${EXAMPLE_CONTEXT_ID:-missing}\"\n",
             "export CTX_RC_ONLY=rc-only-stale\n",
+            "export DERIVED_FROM_POLICY_SET=\"${CTX_POLICY_SET:-missing}\"\n",
             "export SNAPSHOT_KEEP=from-rc\n",
         ),
     )?;
@@ -805,7 +973,7 @@ async fn snapshot_prewarm_and_replay_share_cache_across_clients_and_absences() -
             "CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS".to_string(),
             "CODEX_PLUGIN_METRICS_OUTPUT".to_string(),
         ],
-        r#set: HashMap::new(),
+        r#set: HashMap::from([("CTX_POLICY_SET".to_string(), "policy-wins".to_string())]),
         include_only: Vec::new(),
     };
 
@@ -817,6 +985,7 @@ async fn snapshot_prewarm_and_replay_share_cache_across_clients_and_absences() -
             ),
             ("PATH".to_string(), "/usr/bin:/bin".to_string()),
             ("CODEX_VERSION".to_string(), "0.0.0".to_string()),
+            ("CTX_POLICY_SET".to_string(), "policy-wins".to_string()),
         ]);
         for (key, value) in extra_env {
             env.insert((*key).to_string(), (*value).to_string());
@@ -838,6 +1007,7 @@ async fn snapshot_prewarm_and_replay_share_cache_across_clients_and_absences() -
                     name: "bash".to_string(),
                     path: "/bin/bash".to_string(),
                 },
+                client_env_patterns: vec!["EXAMPLE_CONTEXT_ID".to_string(), "CTX_*".to_string()],
             }),
             tty: false,
             pipe_stdin: false,
@@ -877,7 +1047,7 @@ async fn snapshot_prewarm_and_replay_share_cache_across_clients_and_absences() -
 
     let run_exec = |extra_env: &[(&str, &str)]| {
         let params = make_params(
-            "printf '%s|%s|%s|%s|%s|%s|%s' \"${EXAMPLE_CONTEXT_ID:-unset}\" \"${CTX_A:-unset}\" \"${CTX_B:-unset}\" \"${CTX_RC_ONLY:-unset}\" \"${DERIVED_FROM_VERSION:-unset}\" \"${DERIVED_FROM_CTX:-unset}\" \"${SNAPSHOT_KEEP:-unset}\"",
+            "printf '%s|%s|%s|%s|%s|%s|%s|%s|%s' \"${EXAMPLE_CONTEXT_ID:-unset}\" \"${CTX_A:-unset}\" \"${CTX_B:-unset}\" \"${CTX_RC_ONLY:-unset}\" \"${DERIVED_FROM_VERSION:-unset}\" \"${DERIVED_FROM_CTX:-unset}\" \"${SNAPSHOT_KEEP:-unset}\" \"${CTX_POLICY_SET:-unset}\" \"${DERIVED_FROM_POLICY_SET:-missing}\"",
             extra_env,
         );
         let cache = &cache;
@@ -937,15 +1107,15 @@ async fn snapshot_prewarm_and_replay_share_cache_across_clients_and_absences() -
 
     assert_eq!(
         run_exec(&[("EXAMPLE_CONTEXT_ID", "client-a"), ("CTX_A", "val-a")]).await?,
-        "client-a|val-a|unset|unset|0.0.0|rc-stale|from-rc"
+        "client-a|val-a|unset|unset|0.0.0|rc-stale|from-rc|policy-wins|policy-wins"
     );
     assert_eq!(
         run_exec(&[("EXAMPLE_CONTEXT_ID", "client-b"), ("CTX_B", "val-b")]).await?,
-        "client-b|unset|val-b|unset|0.0.0|rc-stale|from-rc"
+        "client-b|unset|val-b|unset|0.0.0|rc-stale|from-rc|policy-wins|policy-wins"
     );
     assert_eq!(
         run_exec(&[]).await?,
-        "unset|unset|unset|unset|0.0.0|rc-stale|from-rc"
+        "unset|unset|unset|unset|0.0.0|rc-stale|from-rc|policy-wins|policy-wins"
     );
     assert_eq!(std::fs::read_to_string(home.path().join("captures"))?, "x");
     Ok(())

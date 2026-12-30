@@ -26,6 +26,7 @@ use crate::exec_env::inject_permission_profile_env;
 use crate::exec_env::inject_session_env;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
+use crate::shell::Shell;
 use crate::shell::ShellType;
 use crate::tools::handlers::unified_exec::preparation::PreparedExecCommand;
 use crate::tools::sandboxing::executor_windows_sandbox_selection;
@@ -143,17 +144,16 @@ impl Session {
                         environment.shell_environment_policy(),
                         &selected_client_env_patterns,
                     )),
-                    shell_snapshot: Some(ShellSnapshotRequest {
-                        scope_id: format!(
+                    shell_snapshot: Some(build_shell_snapshot_request(
+                        format!(
                             "{}:{}",
                             session.thread_id(),
                             environment.selection.environment_id
                         ),
-                        shell: ShellInfo {
-                            name: shell.name().to_string(),
-                            path: shell.shell_path.to_string_lossy().into_owned(),
-                        },
-                    }),
+                        shell,
+                        environment.environment().is_remote(),
+                        &selected_client_env_patterns,
+                    )),
                     env,
                     tty: false,
                     pipe_stdin: false,
@@ -190,17 +190,43 @@ pub(super) fn shell_snapshot_request(
     }
 
     let shell = &request.resolved.shell.shell;
-    Some(ShellSnapshotRequest {
-        scope_id: format!(
+    let selected_client_env_patterns = prewarm_selected_client_env_patterns(
+        context.step_context.turn.client_launch_environment.as_ref(),
+    );
+    Some(build_shell_snapshot_request(
+        format!(
             "{}:{}",
             context.session.thread_id(),
             request.turn_environment.selection.environment_id
         ),
+        shell,
+        request.turn_environment.environment().is_remote(),
+        &selected_client_env_patterns,
+    ))
+}
+
+fn build_shell_snapshot_request(
+    scope_id: String,
+    shell: &Shell,
+    environment_is_remote: bool,
+    selected_client_env_patterns: &[EnvironmentVariablePattern],
+) -> ShellSnapshotRequest {
+    let client_env_patterns = if environment_is_remote {
+        Vec::new()
+    } else {
+        selected_client_env_patterns
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    };
+    ShellSnapshotRequest {
+        scope_id,
         shell: ShellInfo {
             name: shell.name().to_string(),
             path: shell.shell_path.to_string_lossy().into_owned(),
         },
-    })
+        client_env_patterns,
+    }
 }
 
 fn prewarm_selected_client_env_patterns(
@@ -288,5 +314,114 @@ mod tests {
         assert!(!patterns_debug.contains(secret_b));
         assert!(!policy_debug.contains(secret_a));
         assert!(!policy_debug.contains(secret_b));
+    }
+
+    #[test]
+    fn build_shell_snapshot_request_shares_local_patterns_and_excludes_remote_and_values() {
+        let shell = Shell {
+            shell_type: ShellType::Bash,
+            shell_path: std::path::PathBuf::from("/bin/bash"),
+        };
+        let scope_id = "thread-1:local".to_string();
+
+        // Disabled forwarding (`None` and empty selection) produces empty `client_env_patterns`.
+        let none_patterns = prewarm_selected_client_env_patterns(/*client_env*/ None);
+        let empty_client_env = ClientLaunchEnvironment::default();
+        let empty_patterns = prewarm_selected_client_env_patterns(Some(&empty_client_env));
+        assert_eq!(
+            build_shell_snapshot_request(
+                scope_id.clone(),
+                &shell,
+                /*environment_is_remote*/ false,
+                &none_patterns,
+            )
+            .client_env_patterns,
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            build_shell_snapshot_request(
+                scope_id.clone(),
+                &shell,
+                /*environment_is_remote*/ false,
+                &empty_patterns,
+            )
+            .client_env_patterns,
+            Vec::<String>::new()
+        );
+
+        let patterns = vec![
+            EnvironmentVariablePattern::new_case_insensitive("EXAMPLE_CONTEXT_ID"),
+            EnvironmentVariablePattern::new_case_insensitive("CTX_*"),
+        ];
+        let secret_a = "client-a-secret-value";
+        let secret_b = "client-b-secret-value";
+        let client_a = ClientLaunchEnvironment::new(
+            patterns.clone(),
+            [
+                ("EXAMPLE_CONTEXT_ID".to_string(), secret_a.to_string()),
+                ("CTX_TOKEN".to_string(), "tok-a".to_string()),
+            ],
+        );
+        let client_b = ClientLaunchEnvironment::new(
+            patterns.clone(),
+            [("EXAMPLE_CONTEXT_ID".to_string(), secret_b.to_string())],
+        );
+        let client_absent = ClientLaunchEnvironment::new(patterns, std::iter::empty());
+
+        let prewarm_request = build_shell_snapshot_request(
+            scope_id.clone(),
+            &shell,
+            /*environment_is_remote*/ false,
+            &prewarm_selected_client_env_patterns(Some(&client_a)),
+        );
+        let exec_a_request = build_shell_snapshot_request(
+            scope_id.clone(),
+            &shell,
+            /*environment_is_remote*/ false,
+            &prewarm_selected_client_env_patterns(Some(&client_a)),
+        );
+        let exec_b_request = build_shell_snapshot_request(
+            scope_id.clone(),
+            &shell,
+            /*environment_is_remote*/ false,
+            &prewarm_selected_client_env_patterns(Some(&client_b)),
+        );
+        let exec_absent_request = build_shell_snapshot_request(
+            scope_id.clone(),
+            &shell,
+            /*environment_is_remote*/ false,
+            &prewarm_selected_client_env_patterns(Some(&client_absent)),
+        );
+
+        assert_eq!(
+            prewarm_request.client_env_patterns,
+            vec!["EXAMPLE_CONTEXT_ID".to_string(), "CTX_*".to_string()]
+        );
+        assert_eq!(prewarm_request, exec_a_request);
+        assert_eq!(prewarm_request, exec_b_request);
+        assert_eq!(prewarm_request, exec_absent_request);
+
+        // Remote environments always omit `client_env_patterns`.
+        let remote_request = build_shell_snapshot_request(
+            scope_id,
+            &shell,
+            /*environment_is_remote*/ true,
+            &prewarm_selected_client_env_patterns(Some(&client_a)),
+        );
+        assert_eq!(remote_request.client_env_patterns, Vec::<String>::new());
+
+        // Zero client values appear in the request or its `Debug` output.
+        for request in [
+            &prewarm_request,
+            &exec_a_request,
+            &exec_b_request,
+            &exec_absent_request,
+            &remote_request,
+        ] {
+            let debug = format!("{request:?}");
+            assert!(!debug.contains(secret_a));
+            assert!(!debug.contains(secret_b));
+            assert!(!debug.contains("tok-a"));
+        }
     }
 }

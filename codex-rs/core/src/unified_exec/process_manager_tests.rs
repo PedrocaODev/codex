@@ -310,6 +310,7 @@ async fn exec_server_params_use_path_uri_and_env_policy_overlay_contract() {
             name: "bash".to_string(),
             path: "/bin/bash".to_string(),
         },
+        client_env_patterns: Vec::new(),
     });
     let mut snapshot_env = params.env;
     snapshot_env.remove("PATH");
@@ -1050,6 +1051,7 @@ async fn exec_server_params_for_request_overlays_client_env_and_preserves_path_w
             name: "bash".to_string(),
             path: "/bin/bash".to_string(),
         },
+        client_env_patterns: Vec::new(),
     });
     request.exec_server_env_config = Some(ExecServerEnvConfig {
         policy: codex_exec_server::ExecEnvPolicy {

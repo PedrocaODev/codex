@@ -400,19 +400,6 @@ impl ShellSnapshotCache {
     }
 }
 
-const CODEX_RUNTIME_STARTUP_ENV_VARS: &[&str] = &[
-    "CODEX_VERSION",
-    "CODEX_PERMISSION_PROFILE",
-    "CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS",
-    "CODEX_PLUGIN_METRICS_OUTPUT",
-];
-
-fn is_codex_runtime_startup_env_var(key: &str) -> bool {
-    CODEX_RUNTIME_STARTUP_ENV_VARS
-        .iter()
-        .any(|runtime_key| key.eq_ignore_ascii_case(runtime_key))
-}
-
 #[tracing::instrument(
     name = "codex.exec_server.process_capture_shell_snapshot",
     skip_all,
@@ -491,25 +478,29 @@ done
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     if proxy.is_none()
-        && let Some(env_policy) = params.env_policy.as_ref()
+        && let Some(request) = params.shell_snapshot.as_ref()
+        && !request.client_env_patterns.is_empty()
     {
-        let exclude_patterns: Vec<EnvironmentVariablePattern> = env_policy
-            .exclude
+        let client_env_patterns: Vec<EnvironmentVariablePattern> = request
+            .client_env_patterns
             .iter()
             .map(|pattern| EnvironmentVariablePattern::new_case_insensitive(pattern))
             .collect();
         for key in params.env.keys() {
-            let is_set = if cfg!(windows) {
-                env_policy
-                    .r#set
-                    .keys()
-                    .any(|set_key| set_key.eq_ignore_ascii_case(key))
-            } else {
-                env_policy.r#set.contains_key(key)
-            };
+            let is_set = params.env_policy.as_ref().is_some_and(|env_policy| {
+                if cfg!(windows) {
+                    env_policy
+                        .r#set
+                        .keys()
+                        .any(|set_key| set_key.eq_ignore_ascii_case(key))
+                } else {
+                    env_policy.r#set.contains_key(key)
+                }
+            });
             if !is_set
-                && !is_codex_runtime_startup_env_var(key)
-                && exclude_patterns.iter().any(|pattern| pattern.matches(key))
+                && client_env_patterns
+                    .iter()
+                    .any(|pattern| pattern.matches(key))
             {
                 command.env_remove(key);
             }

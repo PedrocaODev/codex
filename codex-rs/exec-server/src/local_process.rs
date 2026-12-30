@@ -1606,6 +1606,7 @@ mod tests {
                     name: "bash".into(),
                     path: "/bin/bash".into(),
                 },
+                client_env_patterns: Vec::new(),
             });
             let error = backend
                 .prewarm_shell_snapshot(params.clone())
