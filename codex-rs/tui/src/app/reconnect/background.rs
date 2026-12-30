@@ -43,6 +43,7 @@ impl App {
             session.thread_tool_transport(),
             ReconnectPresentation::Background,
             session.model_provider_override.clone(),
+            session.client_environment_arc(),
         );
         let attempt = with_network_policy(session, attempt);
         backends.stop_events(slot);

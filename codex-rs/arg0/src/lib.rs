@@ -20,8 +20,14 @@ use std::os::unix::fs::symlink;
 use std::os::windows::fs::OpenOptionsExt;
 use tempfile::TempDir;
 
+mod launch_env;
 #[cfg(target_os = "linux")]
 mod linux_startup_env;
+
+pub use launch_env::LaunchEnvironmentOverrides;
+pub use launch_env::LaunchEnvironmentVarsOs;
+pub use launch_env::launch_environment_vars_os;
+pub use launch_env::reconstruct_launch_vars_os;
 
 /// Pane-scoped credential. Only the interactive CLI may retain a private copy.
 pub const TERMINAL_RESUME_TOKEN_ENV: &str = "OSC7577_TOKEN";
@@ -166,7 +172,8 @@ pub fn arg0_dispatch() -> Option<Arg0PathEntryGuard> {
 
     // This modifies the environment, which is not thread-safe, so do this
     // before creating any threads/the Tokio runtime.
-    load_dotenv();
+    let mut launch_env_overrides = LaunchEnvironmentOverrides::default();
+    load_dotenv(&mut launch_env_overrides);
 
     let (path_entry_guard, updated_path_env_var) = prepare_path_env_var_with_aliases(
         InstallContext::current(),
@@ -174,12 +181,14 @@ pub fn arg0_dispatch() -> Option<Arg0PathEntryGuard> {
         prepare_path_entry_for_codex_aliases,
     );
     if let Some(updated_path_env_var) = updated_path_env_var {
+        launch_env_overrides.record_before_set_var(std::ffi::OsStr::new("PATH"));
         // It is safe to call set_var() because our process is single-threaded at
         // this point in its execution.
         unsafe {
             std::env::set_var("PATH", updated_path_env_var);
         }
     }
+    let _ = launch_env::record_launch_env_overrides(launch_env_overrides);
     path_entry_guard
 }
 
@@ -315,19 +324,39 @@ const ILLEGAL_ENV_VAR_PREFIX: &str = "CODEX_";
 ///
 /// Security: Do not allow `.env` files to create or modify any variables
 /// with names starting with `CODEX_`.
-fn load_dotenv() {
+fn load_dotenv(launch_env_overrides: &mut LaunchEnvironmentOverrides) {
     if let Ok(codex_home) = find_codex_home()
         && let dotenv_path = codex_home.join(".env")
         && dotenv_path.is_file()
         && let Ok(iter) = dotenvy::from_path_iter(dotenv_path)
     {
-        set_filtered(iter);
+        set_filtered(iter, launch_env_overrides);
     }
 }
 
 /// Helper to set vars from a dotenvy iterator while filtering out `CODEX_` keys.
-fn set_filtered<I>(iter: I)
+fn set_filtered<I>(iter: I, launch_env_overrides: &mut LaunchEnvironmentOverrides)
 where
+    I: IntoIterator<Item = Result<(String, String), dotenvy::Error>>,
+{
+    set_filtered_with(
+        iter,
+        launch_env_overrides,
+        |k| std::env::var_os(k),
+        |k, v| {
+            // It is safe to call set_var() because our process is
+            // single-threaded at this point in its execution.
+            unsafe { std::env::set_var(k, v) };
+        },
+    );
+}
+
+pub(crate) fn set_filtered_with<I>(
+    iter: I,
+    launch_env_overrides: &mut LaunchEnvironmentOverrides,
+    mut current_value: impl FnMut(&std::ffi::OsStr) -> Option<OsString>,
+    mut set_var: impl FnMut(&std::ffi::OsStr, &std::ffi::OsStr),
+) where
     I: IntoIterator<Item = Result<(String, String), dotenvy::Error>>,
 {
     for result in iter {
@@ -341,9 +370,9 @@ where
             && !key.eq_ignore_ascii_case(TERMINAL_RESUME_TOKEN_ENV)
             && !key.eq_ignore_ascii_case(LEGACY_RESUME_TOKEN_ENV)
         {
-            // It is safe to call set_var() because our process is
-            // single-threaded at this point in its execution.
-            unsafe { std::env::set_var(&key, &value) };
+            launch_env_overrides
+                .record_before_set_var_with(std::ffi::OsStr::new(&key), &mut current_value);
+            set_var(std::ffi::OsStr::new(&key), std::ffi::OsStr::new(&value));
         }
     }
 }

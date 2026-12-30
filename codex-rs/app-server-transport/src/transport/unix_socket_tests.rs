@@ -551,3 +551,55 @@ fn assert_socket_path_removed(_socket_path: &Path) {
     // uds_windows uses a regular filesystem path as its rendezvous point,
     // but there is no Unix socket filesystem node to assert on.
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn verified_local_daemon_socket_is_idempotent_and_rejects_unverified_targets() -> IoResult<()>
+{
+    use super::unix_socket::bind_private_daemon_socket;
+    use super::unix_socket::protected_socket_path;
+    use super::unix_socket::verified_local_daemon_socket;
+
+    let temp_dir = tempfile::TempDir::new()?;
+    let custom_socket_dir = temp_dir.path().join("custom");
+    std::fs::create_dir_all(&custom_socket_dir)?;
+
+    // 1. Verified custom Unix socket via bind_private_daemon_socket returns physical_path,
+    // and passing physical_path back is idempotent.
+    let rendezvous = AbsolutePathBuf::from_absolute_path(custom_socket_dir.join("daemon.sock"))?;
+    let (_listener, _guard) = bind_private_daemon_socket(rendezvous.as_path()).await?;
+    let expected_physical =
+        AbsolutePathBuf::from_absolute_path(protected_socket_path(rendezvous.as_path())?)?;
+    assert_eq!(
+        verified_local_daemon_socket(rendezvous.as_path())?,
+        Some(expected_physical.clone())
+    );
+    assert_eq!(
+        verified_local_daemon_socket(expected_physical.as_path())?,
+        Some(expected_physical.clone())
+    );
+
+    // 2. Raw UnixListener::bind at custom path (e.g. SSH forwarding) returns None.
+    let raw_path = custom_socket_dir.join("raw.sock");
+    let _raw_listener = std::os::unix::net::UnixListener::bind(&raw_path)?;
+    assert_eq!(verified_local_daemon_socket(&raw_path)?, None);
+
+    // 3. Dangling rendezvous symlink pointing to non-existent physical_path returns None.
+    let dangling_rendezvous = custom_socket_dir.join("dangling.sock");
+    let missing_physical = protected_socket_path(&dangling_rendezvous)?;
+    let _ = std::fs::remove_file(&missing_physical);
+    std::os::unix::fs::symlink(&missing_physical, &dangling_rendezvous)?;
+    assert_eq!(verified_local_daemon_socket(&dangling_rendezvous)?, None);
+
+    // 4. Symlink placed inside shared_daemon_socket_directory (even with 64-hex name) returns None.
+    let shared_dir = codex_uds::shared_daemon_socket_directory()?;
+    let hex_symlink =
+        shared_dir.join("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+    let _ = std::fs::remove_file(&hex_symlink);
+    std::os::unix::fs::symlink(&raw_path, &hex_symlink)?;
+    let symlink_result = verified_local_daemon_socket(&hex_symlink);
+    let _ = std::fs::remove_file(&hex_symlink);
+    assert_eq!(symlink_result?, None);
+
+    Ok(())
+}

@@ -319,3 +319,144 @@ fn capture_client_environment_os_skips_non_utf8_and_short_circuits_empty_pattern
         BTreeMap::from([("HERDR_LANE".to_string(), "alpha".to_string())])
     );
 }
+
+#[test]
+fn resolve_forward_client_env_patterns_from_config_validates_independently() {
+    let disabled_with_invalid_model: toml::Value = toml::from_str("model = 1").expect("parse toml");
+    assert_eq!(
+        resolve_forward_client_env_patterns_from_config(&disabled_with_invalid_model)
+            .expect("unrelated invalid model should not fail forward_client_env"),
+        Vec::<String>::new()
+    );
+
+    let enabled_with_invalid_siblings: toml::Value = toml::from_str(
+        r#"
+model = 1
+
+[shell_environment_policy]
+inherit = 123
+forward_client_env = ["HERDR_*", "FOO"]
+"#,
+    )
+    .expect("parse toml");
+    assert_eq!(
+        resolve_forward_client_env_patterns_from_config(&enabled_with_invalid_siblings)
+            .expect("unrelated invalid siblings should not fail forward_client_env"),
+        vec!["HERDR_*".to_string(), "FOO".to_string()]
+    );
+
+    let invalid_cases = [
+        r#"[shell_environment_policy]
+forward_client_env = [""]"#,
+        r#"[shell_environment_policy]
+forward_client_env = ["   "]"#,
+        r#"[shell_environment_policy]
+forward_client_env = ["FOO=BAR"]"#,
+        "[shell_environment_policy]\nforward_client_env = [\"FOO\\u0000BAR\"]",
+        r#"[shell_environment_policy]
+forward_client_env = [123]"#,
+        r#"[shell_environment_policy]
+forward_client_env = "FOO""#,
+        r#"shell_environment_policy = "bad""#,
+    ];
+    for raw in invalid_cases {
+        let value: toml::Value = toml::from_str(raw).expect("parse invalid toml");
+        assert!(
+            resolve_forward_client_env_patterns_from_config(&value).is_err(),
+            "expected error for:\n{raw}"
+        );
+    }
+}
+
+#[test]
+fn capture_client_environment_from_os_is_lazy_and_filters_vars() {
+    use std::cell::Cell;
+    use std::ffi::OsString;
+
+    // Empty patterns -> read_vars not called, returns None.
+    let called = Cell::new(false);
+    let result = capture_client_environment_from_os(&[], || {
+        called.set(true);
+        Vec::<(OsString, OsString)>::new()
+    });
+    assert_eq!(result, None);
+    assert!(!called.get(), "read_vars must not run when patterns empty");
+
+    // Only invalid patterns -> read_vars not called, returns None.
+    let called_invalid = Cell::new(false);
+    let result_invalid = capture_client_environment_from_os(
+        &[
+            "".to_string(),
+            "   ".to_string(),
+            "A=B".to_string(),
+            "A\0B".to_string(),
+        ],
+        || {
+            called_invalid.set(true);
+            Vec::<(OsString, OsString)>::new()
+        },
+    );
+    assert_eq!(result_invalid, None);
+    assert!(
+        !called_invalid.get(),
+        "read_vars must not run when all patterns are invalid"
+    );
+
+    // Selected absent names -> read_vars called, returns Some with empty values.
+    let called_absent = Cell::new(false);
+    let absent_result = capture_client_environment_from_os(&["MISSING_VAR".to_string()], || {
+        called_absent.set(true);
+        vec![(OsString::from("OTHER"), OsString::from("1"))]
+    })
+    .expect("valid pattern with no matching vars should return Some");
+    assert!(called_absent.get());
+    assert_eq!(absent_result.patterns, vec!["MISSING_VAR".to_string()]);
+    assert!(absent_result.values.is_empty());
+
+    // Exact + glob matching, skipping non-inheritable vars.
+    let captured = capture_client_environment_from_os(
+        &[
+            "EXACT_VAR".to_string(),
+            "CODEX_*".to_string(),
+            "HERDR_*".to_string(),
+        ],
+        || {
+            vec![
+                (OsString::from("EXACT_VAR"), OsString::from("yes")),
+                (OsString::from("HERDR_LANE"), OsString::from("one")),
+                (
+                    OsString::from("CODEX_EXEC_SERVER_NOISE_AUTH_TOKEN"),
+                    OsString::from("secret"),
+                ),
+                (OsString::from("UNRELATED"), OsString::from("no")),
+            ]
+        },
+    )
+    .expect("valid patterns should return Some");
+    assert_eq!(
+        captured.values,
+        BTreeMap::from([
+            ("EXACT_VAR".to_string(), "yes".to_string()),
+            ("HERDR_LANE".to_string(), "one".to_string()),
+        ])
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let unix_captured = capture_client_environment_from_os(&["HERDR_*".to_string()], || {
+            vec![
+                (OsString::from("HERDR_OK"), OsString::from("ok")),
+                (
+                    OsString::from("HERDR_BAD_VAL"),
+                    OsString::from_vec(vec![0xff, 0xfe]),
+                ),
+            ]
+        })
+        .expect("valid pattern should return Some");
+        assert_eq!(
+            unix_captured.values,
+            BTreeMap::from([("HERDR_OK".to_string(), "ok".to_string())])
+        );
+    }
+}

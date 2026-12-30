@@ -503,7 +503,7 @@ pub(crate) struct AppServerSession {
     task_tool_capabilities_dir: Option<AbsolutePathBuf>,
     pub(crate) task_search: crate::task_mentions::TaskSearch,
     remote_cwd_override: Option<PathBuf>,
-    client_environment: Option<codex_app_server_protocol::TurnClientEnvironment>,
+    client_environment: Option<Arc<codex_app_server_protocol::TurnClientEnvironment>>,
     thread_params_mode: ThreadParamsMode,
     /// Explicit CLI provider selection, distinct from resolved configuration defaults.
     pub(crate) model_provider_override: Option<String>,
@@ -918,7 +918,7 @@ impl AppServerSession {
         view.background_resumes = Arc::clone(&self.background_resumes);
         view.folder_reads = self.folder_reads.clone();
         view.remote_cwd_override = self.remote_cwd_override.clone();
-        view.client_environment = self.client_environment.clone();
+        view.client_environment = self.client_environment.as_ref().map(Arc::clone);
         view.model_provider_override = self.model_provider_override.clone();
         view.history_support = self.history_support;
         view.thread_settings_update_supported = self.thread_settings_update_supported;
@@ -1058,7 +1058,7 @@ impl AppServerSession {
 
     pub(crate) fn with_client_environment(
         mut self,
-        client_environment: Option<codex_app_server_protocol::TurnClientEnvironment>,
+        client_environment: Option<Arc<codex_app_server_protocol::TurnClientEnvironment>>,
     ) -> Self {
         self.client_environment = client_environment;
         self
@@ -1067,7 +1067,13 @@ impl AppServerSession {
     pub(crate) fn client_environment(
         &self,
     ) -> Option<&codex_app_server_protocol::TurnClientEnvironment> {
-        self.client_environment.as_ref()
+        self.client_environment.as_deref()
+    }
+
+    pub(crate) fn client_environment_arc(
+        &self,
+    ) -> Option<Arc<codex_app_server_protocol::TurnClientEnvironment>> {
+        self.client_environment.as_ref().map(Arc::clone)
     }
 
     pub(crate) fn uses_remote_workspace(&self) -> bool {
@@ -2635,7 +2641,7 @@ impl AppServerSession {
             selection.apply(&mut params);
         }
         if self.thread_params_mode != ThreadParamsMode::Cloud {
-            params.client_environment = self.client_environment.clone();
+            params.client_environment = self.client_environment.as_deref().cloned();
         }
         let request_id = self.next_request_id();
         self.request_handle
@@ -6699,36 +6705,40 @@ mod tests {
     fn request_view_preserves_client_environment() {
         let (client, _commands, _events) =
             codex_app_server_client::CloudClient::channel(/*capacity*/ 1);
-        let env = codex_app_server_protocol::TurnClientEnvironment {
+        let env = Arc::new(codex_app_server_protocol::TurnClientEnvironment {
             patterns: vec!["CARGO_*".to_string()],
             values: [("CARGO_HOME".to_string(), "/tmp/cargo".to_string())]
                 .into_iter()
                 .collect(),
-        };
+        });
         let session = AppServerSession::new(
             crate::backend_id::BackendId::new(),
             AppServerClient::Cloud(client),
             ThreadParamsMode::Embedded,
         )
-        .with_client_environment(Some(env.clone()));
+        .with_client_environment(Some(Arc::clone(&env)));
 
         let view = session.request_view();
-        assert_eq!(view.client_environment(), Some(&env));
+        assert_eq!(view.client_environment(), Some(env.as_ref()));
+        let view_arc = view
+            .client_environment_arc()
+            .expect("view should retain Arc client environment");
+        assert!(Arc::ptr_eq(&view_arc, &env));
     }
 
     #[tokio::test]
     async fn turn_start_client_environment_respects_mode_and_configuration() {
-        let env = codex_app_server_protocol::TurnClientEnvironment {
+        let env = Arc::new(codex_app_server_protocol::TurnClientEnvironment {
             patterns: vec!["FOO".to_string()],
             values: [("FOO".to_string(), "bar".to_string())]
                 .into_iter()
                 .collect(),
-        };
+        });
         let cases = [
             (
                 ThreadParamsMode::Embedded,
-                Some(env.clone()),
-                Some(env.clone()),
+                Some(Arc::clone(&env)),
+                Some((*env).clone()),
             ),
             (ThreadParamsMode::Embedded, None, None),
             (ThreadParamsMode::Cloud, Some(env), None),

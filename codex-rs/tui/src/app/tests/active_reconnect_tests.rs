@@ -833,6 +833,7 @@ async fn reconnect_exhaustion_and_unknown_initial_thread_stay_offline() -> Resul
             crate::dynamic_tools_mcp::ThreadToolTransport::Dynamic,
             ReconnectPresentation::Conversation,
             Default::default(),
+            /*client_environment*/ None,
         )
     };
     assert!(reconnect_thread(None).await.is_err());
@@ -1045,6 +1046,7 @@ async fn reconnect_allows_slow_hydration_but_bounds_a_stalled_server() -> Result
             crate::dynamic_tools_mcp::ThreadToolTransport::Dynamic,
             ReconnectPresentation::Conversation,
             Default::default(),
+            /*client_environment*/ None,
         )
         .await;
         let elapsed = start.elapsed().as_secs();
@@ -1247,5 +1249,131 @@ async fn interrupt_failure_displays_once_when_replay_beats_live_delivery() -> Re
         assert!(source.lock().await.buffer.is_empty());
         server.shutdown().await?;
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reconnect_retains_client_environment_only_for_verified_local_daemon() -> Result<()> {
+    use sha2::Digest;
+    use sha2::Sha256;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RemoveOnDrop(Vec<PathBuf>);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            for path in &self.0 {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    let (app, _events, _) = make_test_app_with_channels().await;
+    let temp_dir = tempfile::tempdir()?;
+    let client_env = Arc::new(codex_app_server_protocol::TurnClientEnvironment {
+        patterns: vec!["HERDR_*".to_string()],
+        values: [("HERDR_LANE".to_string(), "one".to_string())]
+            .into_iter()
+            .collect(),
+    });
+
+    // 1. Verified local daemon Unix socket -> retains original Arc via Arc::ptr_eq.
+    let shared_dir = codex_uds::prepare_shared_daemon_socket_directory()?;
+    let rendezvous = temp_dir.path().join("verified.sock");
+    let canonical = std::fs::canonicalize(temp_dir.path())?.join("verified.sock");
+    let hash = Sha256::digest(canonical.as_os_str().as_bytes());
+    let physical = shared_dir.join(format!("{hash:x}"));
+    let raw_path = temp_dir.path().join("raw.sock");
+    let _cleanup = RemoveOnDrop(vec![rendezvous.clone(), physical.clone(), raw_path.clone()]);
+    let _ = std::fs::remove_file(&physical);
+    let _ = std::fs::remove_file(&rendezvous);
+    let std_listener = std::os::unix::net::UnixListener::bind(&physical)?;
+    std_listener.set_nonblocking(true)?;
+    std::fs::set_permissions(&physical, std::fs::Permissions::from_mode(0o600))?;
+    std::os::unix::fs::symlink(&physical, &rendezvous)?;
+    let verified_listener = tokio::net::UnixListener::from_std(std_listener)?;
+
+    let verified_server = tokio::spawn(async move {
+        let (stream, _) = verified_listener.accept().await?;
+        serve_reconnect_requests(
+            tokio_tungstenite::accept_async(stream).await?,
+            |_request| async move { None },
+        )
+        .await
+    });
+
+    let verified_endpoint = crate::RemoteAppServerEndpoint::UnixSocket {
+        socket_path: AbsolutePathBuf::from_absolute_path(&physical)?,
+    };
+    tokio::time::timeout(Duration::from_secs(/*secs*/ 30), async {
+        let reconnected_verified = reconnect(
+            crate::backend_id::BackendId::new(),
+            AppServerTarget::LocalDaemon {
+                endpoint: verified_endpoint,
+                allow_embedded_fallback: false,
+            },
+            app.config.clone(),
+            app.local_settings.clone(),
+            app.chat_widget.statusline_feature_enabled,
+            /*thread_id*/ None,
+            /*interrupted_daybreak_switch*/ None,
+            /*remote_cwd*/ None,
+            crate::dynamic_tools_mcp::ThreadToolTransport::Dynamic,
+            ReconnectPresentation::Overview,
+            Default::default(),
+            Some(Arc::clone(&client_env)),
+        )
+        .await?;
+        let retained = reconnected_verified
+            .session
+            .client_environment_arc()
+            .expect("verified local daemon reconnect should retain client environment");
+        assert!(Arc::ptr_eq(&retained, &client_env));
+        reconnected_verified.session.shutdown().await?;
+        let _methods = verified_server.await??;
+        Ok::<(), color_eyre::Report>(())
+    })
+    .await??;
+
+    // 2. Unverified Unix socket -> connects, but drops client_environment (None).
+    let raw_listener = tokio::net::UnixListener::bind(&raw_path)?;
+    let raw_server = tokio::spawn(async move {
+        let (stream, _) = raw_listener.accept().await?;
+        serve_reconnect_requests(
+            tokio_tungstenite::accept_async(stream).await?,
+            |_request| async move { None },
+        )
+        .await
+    });
+
+    let raw_endpoint = crate::RemoteAppServerEndpoint::UnixSocket {
+        socket_path: AbsolutePathBuf::from_absolute_path(&raw_path)?,
+    };
+    tokio::time::timeout(Duration::from_secs(/*secs*/ 30), async {
+        let reconnected_raw = reconnect(
+            crate::backend_id::BackendId::new(),
+            AppServerTarget::Remote {
+                endpoint: raw_endpoint,
+            },
+            app.config.clone(),
+            app.local_settings.clone(),
+            app.chat_widget.statusline_feature_enabled,
+            /*thread_id*/ None,
+            /*interrupted_daybreak_switch*/ None,
+            /*remote_cwd*/ None,
+            crate::dynamic_tools_mcp::ThreadToolTransport::Dynamic,
+            ReconnectPresentation::Overview,
+            Default::default(),
+            Some(Arc::clone(&client_env)),
+        )
+        .await?;
+        assert_eq!(reconnected_raw.session.client_environment(), None);
+        reconnected_raw.session.shutdown().await?;
+        let _methods = raw_server.await??;
+        Ok::<(), color_eyre::Report>(())
+    })
+    .await??;
+
     Ok(())
 }

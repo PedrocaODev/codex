@@ -2515,6 +2515,24 @@ fn configured_chatgpt_base_url<'a>(
     }
 }
 
+/// Loads only the config layer stack without deserializing the full [`ConfigToml`].
+pub async fn load_config_layer_stack(
+    codex_home: &Path,
+    cwd: Option<&AbsolutePathBuf>,
+    cli_overrides: Vec<(String, TomlValue)>,
+    options: impl Into<ConfigLoadOptions>,
+) -> std::io::Result<ConfigLayerStack> {
+    load_config_layers_state(
+        LOCAL_FS.as_ref(),
+        codex_home,
+        cwd.cloned(),
+        &cli_overrides,
+        options,
+        &codex_config::NoopThreadConfigLoader,
+    )
+    .await
+}
+
 /// Loads the partially merged config together with the layer stack used to
 /// derive it, before constructing a full [`Config`].
 pub async fn load_config_toml_with_layer_stack(
@@ -2523,15 +2541,8 @@ pub async fn load_config_toml_with_layer_stack(
     cli_overrides: Vec<(String, TomlValue)>,
     options: impl Into<ConfigLoadOptions>,
 ) -> std::io::Result<ConfigTomlLoadResult> {
-    let config_layer_stack = load_config_layers_state(
-        LOCAL_FS.as_ref(),
-        codex_home,
-        cwd.cloned(),
-        &cli_overrides,
-        options,
-        &codex_config::NoopThreadConfigLoader,
-    )
-    .await?;
+    let config_layer_stack =
+        load_config_layer_stack(codex_home, cwd, cli_overrides, options).await?;
 
     let merged_toml = config_layer_stack.effective_config();
     let cfg = deserialize_config_toml_with_base(merged_toml, codex_home).map_err(|e| {

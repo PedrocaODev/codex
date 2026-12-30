@@ -228,6 +228,56 @@ pub fn forward_client_env_patterns(layers: &crate::ConfigLayerStack) -> Vec<Stri
     forward_client_env_patterns_from_config(&layers.effective_config())
 }
 
+pub fn resolve_forward_client_env_patterns_from_config(
+    config: &TomlValue,
+) -> Result<Vec<String>, toml::de::Error> {
+    let Some(policy) = config.get("shell_environment_policy") else {
+        return Ok(Vec::new());
+    };
+    let Some(policy_table) = policy.as_table() else {
+        let _: toml::Table = policy.clone().try_into()?;
+        unreachable!("non-table TomlValue::try_into::<toml::Table>() must fail");
+    };
+    let Some(forward_val) = policy_table.get("forward_client_env") else {
+        return Ok(Vec::new());
+    };
+
+    let mut only_forward = toml::map::Map::new();
+    only_forward.insert("forward_client_env".to_string(), forward_val.clone());
+    let parsed: ShellEnvironmentPolicyToml = TomlValue::Table(only_forward).try_into()?;
+    Ok(parsed.forward_client_env.unwrap_or_default())
+}
+
+pub fn resolve_forward_client_env_patterns(
+    layers: &crate::ConfigLayerStack,
+) -> Result<Vec<String>, toml::de::Error> {
+    resolve_forward_client_env_patterns_from_config(&layers.effective_config())
+}
+
+pub fn capture_client_environment_from_os<F, I>(
+    patterns: &[String],
+    read_vars: F,
+) -> Option<CapturedClientEnvironment>
+where
+    F: FnOnce() -> I,
+    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+{
+    if !patterns
+        .iter()
+        .any(|pattern| is_valid_forward_client_env_pattern(pattern))
+    {
+        return None;
+    }
+
+    let vars = read_vars();
+    capture_client_environment(
+        patterns,
+        vars.into_iter().filter_map(|(name, value)| {
+            Some((name.into_string().ok()?, value.into_string().ok()?))
+        }),
+    )
+}
+
 pub fn capture_client_environment<I>(
     patterns: &[String],
     vars: I,
@@ -277,24 +327,13 @@ pub fn capture_client_environment_os<I>(
 where
     I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
 {
-    if patterns.is_empty() {
-        return None;
-    }
-    capture_client_environment(
-        patterns,
-        vars.into_iter().filter_map(|(name, value)| {
-            Some((name.into_string().ok()?, value.into_string().ok()?))
-        }),
-    )
+    capture_client_environment_from_os(patterns, move || vars)
 }
 
 pub fn capture_process_client_environment(
     patterns: &[String],
 ) -> Option<CapturedClientEnvironment> {
-    if patterns.is_empty() {
-        return None;
-    }
-    capture_client_environment_os(patterns, std::env::vars_os())
+    capture_client_environment_from_os(patterns, std::env::vars_os)
 }
 
 #[cfg(test)]

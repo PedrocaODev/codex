@@ -69,25 +69,37 @@ pub(super) async fn run(cli: Cli, endpoint: RemoteAppServerEndpoint) -> anyhow::
         cli.last_message_file,
         cli.json,
     )?;
-    let client_environment = if matches!(&endpoint, RemoteAppServerEndpoint::UnixSocket { .. }) {
-        let codex_home = find_codex_home()?;
-        capture_unix_socket_client_environment(&codex_home).await?
-    } else {
-        None
+    let (resolved, client_environment) = resolve_and_capture_remote_client_environment_with(
+        endpoint,
+        codex_app_server_client::resolve_client_environment_endpoint,
+        || {
+            find_codex_home()
+                .map(PathBuf::from)
+                .map_err(anyhow::Error::from)
+        },
+        ConfigLoadOptions::default(),
+        codex_arg0::launch_environment_vars_os,
+    )
+    .await?;
+    let connect_args = RemoteAppServerConnectArgs {
+        required_human_approval: false,
+        endpoint: resolved.endpoint,
+        client_name: "codex_exec".into(),
+        client_version: env!("CARGO_PKG_VERSION").into(),
+        experimental_api: true,
+        mcp_server_openai_form_elicitation: false,
+        opt_out_notification_methods: Vec::new(),
+        channel_capacity: DEFAULT_IN_PROCESS_CHANNEL_CAPACITY,
     };
-    let client = AppServerClient::Remote(
-        RemoteAppServerClient::connect(RemoteAppServerConnectArgs {
-            required_human_approval: false,
-            endpoint,
-            client_name: "codex_exec".into(),
-            client_version: env!("CARGO_PKG_VERSION").into(),
-            experimental_api: true,
-            mcp_server_openai_form_elicitation: false,
-            opt_out_notification_methods: Vec::new(),
-            channel_capacity: DEFAULT_IN_PROCESS_CHANNEL_CAPACITY,
-        })
-        .await?,
-    );
+    #[cfg(windows)]
+    let remote_client = if resolved.verified_local_daemon && client_environment.is_some() {
+        RemoteAppServerClient::connect_local_daemon(connect_args).await?
+    } else {
+        RemoteAppServerClient::connect(connect_args).await?
+    };
+    #[cfg(not(windows))]
+    let remote_client = RemoteAppServerClient::connect(connect_args).await?;
+    let client = AppServerClient::Remote(remote_client);
     run_turn(
         client,
         turn,
@@ -99,51 +111,45 @@ pub(super) async fn run(cli: Cli, endpoint: RemoteAppServerEndpoint) -> anyhow::
     .await
 }
 
-async fn capture_unix_socket_client_environment(
-    codex_home: &Path,
-) -> anyhow::Result<Option<codex_app_server_protocol::TurnClientEnvironment>> {
-    let loaded = load_config_toml_with_layer_stack(
-        codex_home,
-        /*cwd*/ None,
-        Vec::new(),
-        ConfigLoadOptions::default(),
-    )
-    .await?;
-    let patterns = codex_config::forward_client_env_patterns(&loaded.config_layer_stack);
-    Ok(
-        codex_config::capture_process_client_environment(&patterns).map(|captured| {
-            codex_app_server_protocol::TurnClientEnvironment {
-                patterns: captured.patterns,
-                values: captured.values,
-            }
-        }),
-    )
-}
-
-#[cfg(test)]
-async fn capture_unix_socket_client_environment_from_vars<I>(
-    codex_home: &Path,
-    vars: I,
-) -> anyhow::Result<Option<codex_app_server_protocol::TurnClientEnvironment>>
+pub(super) async fn resolve_and_capture_remote_client_environment_with<R, H, F, I>(
+    endpoint: RemoteAppServerEndpoint,
+    resolve_endpoint: R,
+    codex_home: H,
+    config_options: ConfigLoadOptions,
+    read_vars: F,
+) -> anyhow::Result<(
+    codex_app_server_client::ResolvedClientEndpoint,
+    Option<codex_app_server_protocol::TurnClientEnvironment>,
+)>
 where
-    I: IntoIterator<Item = (String, String)>,
+    R: FnOnce(RemoteAppServerEndpoint) -> codex_app_server_client::ResolvedClientEndpoint,
+    H: FnOnce() -> anyhow::Result<PathBuf>,
+    F: FnOnce() -> I,
+    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
 {
-    let loaded = load_config_toml_with_layer_stack(
-        codex_home,
+    let resolved = resolve_endpoint(endpoint);
+    if !resolved.verified_local_daemon {
+        return Ok((resolved, None));
+    }
+
+    let codex_home = codex_home()?;
+    let layers = codex_core::config::load_config_layer_stack(
+        &codex_home,
         /*cwd*/ None,
         Vec::new(),
-        ConfigLoadOptions::default(),
+        config_options,
     )
     .await?;
-    let patterns = codex_config::forward_client_env_patterns(&loaded.config_layer_stack);
-    Ok(
-        codex_config::capture_client_environment(&patterns, vars).map(|captured| {
+    let patterns = codex_config::resolve_forward_client_env_patterns(&layers)
+        .context("invalid shell_environment_policy.forward_client_env")?;
+    let captured =
+        codex_config::capture_client_environment_from_os(&patterns, read_vars).map(|captured| {
             codex_app_server_protocol::TurnClientEnvironment {
                 patterns: captured.patterns,
                 values: captured.values,
             }
-        }),
-    )
+        });
+    Ok((resolved, captured))
 }
 
 pub(super) fn validate_cloud(cli: &Cli) -> anyhow::Result<()> {

@@ -1805,26 +1805,103 @@ async fn theme_warning_uses_final_config() -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+struct VerifiedTestDaemonSocket {
+    _listener: std::os::unix::net::UnixListener,
+    rendezvous_path: AbsolutePathBuf,
+    physical_path: AbsolutePathBuf,
+}
+
+#[cfg(unix)]
+impl VerifiedTestDaemonSocket {
+    fn bind(rendezvous_path: AbsolutePathBuf) -> std::io::Result<Self> {
+        use sha2::Digest;
+        use sha2::Sha256;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let shared_dir = codex_uds::prepare_shared_daemon_socket_directory()?;
+        let parent = rendezvous_path.as_path().parent().expect("socket parent");
+        std::fs::create_dir_all(parent)?;
+        let name = rendezvous_path
+            .as_path()
+            .file_name()
+            .expect("socket filename");
+        let canonical = std::fs::canonicalize(parent)?.join(name);
+        let hash = Sha256::digest(canonical.as_os_str().as_bytes());
+        let physical = shared_dir.join(format!("{hash:x}"));
+        let _ = std::fs::remove_file(&physical);
+        let _ = std::fs::remove_file(rendezvous_path.as_path());
+        let listener = std::os::unix::net::UnixListener::bind(&physical)?;
+        std::fs::set_permissions(&physical, std::fs::Permissions::from_mode(0o600))?;
+        std::os::unix::fs::symlink(&physical, rendezvous_path.as_path())?;
+        Ok(Self {
+            _listener: listener,
+            rendezvous_path,
+            physical_path: AbsolutePathBuf::from_absolute_path(physical)?,
+        })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for VerifiedTestDaemonSocket {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.rendezvous_path.as_path());
+        let _ = std::fs::remove_file(self.physical_path.as_path());
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn app_server_target_allows_client_environment_only_on_local_transports() -> std::io::Result<()> {
-    let socket_path = AbsolutePathBuf::relative_to_current_dir("codex.sock")?;
-    let unix_endpoint = RemoteAppServerEndpoint::UnixSocket { socket_path };
+    let temp_dir = TempDir::new()?;
+    let verified_custom = VerifiedTestDaemonSocket::bind(AbsolutePathBuf::from_absolute_path(
+        temp_dir.path().join("custom.sock"),
+    )?)?;
+    let verified_default = VerifiedTestDaemonSocket::bind(
+        codex_app_server_client::app_server_control_socket_path(temp_dir.path())?,
+    )?;
+    let raw_socket_path = temp_dir.path().join("raw.sock");
+    let _raw_listener = std::os::unix::net::UnixListener::bind(&raw_socket_path)?;
+    let raw_endpoint = RemoteAppServerEndpoint::UnixSocket {
+        socket_path: AbsolutePathBuf::from_absolute_path(&raw_socket_path)?,
+    };
     let ws_endpoint = RemoteAppServerEndpoint::WebSocket {
         websocket_url: "ws://127.0.0.1:4500/".to_string(),
         auth_token: None,
     };
 
     assert!(AppServerTarget::Embedded.allows_client_environment());
+
+    for verified_path in [
+        verified_default.rendezvous_path.clone(),
+        verified_default.physical_path.clone(),
+        verified_custom.rendezvous_path.clone(),
+        verified_custom.physical_path.clone(),
+    ] {
+        let endpoint = RemoteAppServerEndpoint::UnixSocket {
+            socket_path: verified_path,
+        };
+        assert!(
+            AppServerTarget::LocalDaemon {
+                endpoint: endpoint.clone(),
+                allow_embedded_fallback: true,
+            }
+            .allows_client_environment()
+        );
+        assert!(AppServerTarget::Remote { endpoint }.allows_client_environment());
+    }
+
     assert!(
-        AppServerTarget::LocalDaemon {
-            endpoint: unix_endpoint.clone(),
+        !AppServerTarget::LocalDaemon {
+            endpoint: raw_endpoint.clone(),
             allow_embedded_fallback: true,
         }
         .allows_client_environment()
     );
     assert!(
-        AppServerTarget::Remote {
-            endpoint: unix_endpoint,
+        !AppServerTarget::Remote {
+            endpoint: raw_endpoint,
         }
         .allows_client_environment()
     );
@@ -1838,18 +1915,27 @@ fn app_server_target_allows_client_environment_only_on_local_transports() -> std
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
-async fn capture_turn_client_environment_from_vars_respects_target_and_patterns()
+async fn capture_turn_client_environment_uses_lazy_source_and_respects_target_and_patterns()
 -> std::io::Result<()> {
+    use std::cell::Cell;
+
     let temp_dir = TempDir::new()?;
-    std::fs::write(
-        temp_dir.path().join("config.toml"),
-        "[shell_environment_policy]\nforward_client_env = [\"FOO_*\", \"BAR\"]\n",
-    )?;
-    let config = build_config(&temp_dir).await?;
-    let socket_path = AbsolutePathBuf::relative_to_current_dir("codex.sock")?;
-    let unix_target = AppServerTarget::Remote {
-        endpoint: RemoteAppServerEndpoint::UnixSocket { socket_path },
+    let verified = VerifiedTestDaemonSocket::bind(AbsolutePathBuf::from_absolute_path(
+        temp_dir.path().join("daemon.sock"),
+    )?)?;
+    let verified_target = AppServerTarget::Remote {
+        endpoint: RemoteAppServerEndpoint::UnixSocket {
+            socket_path: verified.physical_path.clone(),
+        },
+    };
+    let raw_socket_path = temp_dir.path().join("raw.sock");
+    let _raw_listener = std::os::unix::net::UnixListener::bind(&raw_socket_path)?;
+    let unverified_target = AppServerTarget::Remote {
+        endpoint: RemoteAppServerEndpoint::UnixSocket {
+            socket_path: AbsolutePathBuf::from_absolute_path(&raw_socket_path)?,
+        },
     };
     let ws_target = AppServerTarget::Remote {
         endpoint: RemoteAppServerEndpoint::WebSocket {
@@ -1857,21 +1943,56 @@ async fn capture_turn_client_environment_from_vars_respects_target_and_patterns(
             auth_token: None,
         },
     };
-    let vars = [
-        ("FOO_ONE".to_string(), "1".to_string()),
-        ("BAR".to_string(), "2".to_string()),
-        ("OTHER".to_string(), "3".to_string()),
+
+    // Disabled forwarding -> read_vars not called.
+    let disabled_config = build_config(&temp_dir).await?;
+    let called_disabled = Cell::new(false);
+    assert_eq!(
+        capture_turn_client_environment_with(
+            &disabled_config.config_layer_stack,
+            &verified_target,
+            || {
+                called_disabled.set(true);
+                Vec::<(std::ffi::OsString, std::ffi::OsString)>::new()
+            },
+        ),
+        None
+    );
+    assert!(!called_disabled.get());
+
+    // Enabled forwarding -> exact + glob + absent pattern, plus disallowed targets skip read_vars.
+    std::fs::write(
+        temp_dir.path().join("config.toml"),
+        "[shell_environment_policy]\nforward_client_env = [\"FOO_*\", \"BAR\", \"MISSING_VAR\"]\n",
+    )?;
+    let config = build_config(&temp_dir).await?;
+    let vars = vec![
+        (
+            std::ffi::OsString::from("FOO_ONE"),
+            std::ffi::OsString::from("1"),
+        ),
+        (
+            std::ffi::OsString::from("BAR"),
+            std::ffi::OsString::from("2"),
+        ),
+        (
+            std::ffi::OsString::from("OTHER"),
+            std::ffi::OsString::from("3"),
+        ),
     ];
 
-    let captured = capture_turn_client_environment_from_vars(
-        &config.config_layer_stack,
-        &unix_target,
-        vars.clone(),
-    )
-    .expect("unix target should capture matching client env");
+    let captured =
+        capture_turn_client_environment_with(&config.config_layer_stack, &verified_target, || {
+            vars.clone()
+        })
+        .expect("verified unix target should capture matching client env");
     assert_eq!(
         captured.patterns,
-        vec!["FOO_*".to_string(), "BAR".to_string()]
+        vec![
+            "FOO_*".to_string(),
+            "BAR".to_string(),
+            "MISSING_VAR".to_string()
+        ]
     );
     assert_eq!(
         captured.values,
@@ -1883,22 +2004,63 @@ async fn capture_turn_client_environment_from_vars_respects_target_and_patterns(
         .collect()
     );
 
-    assert_eq!(
-        capture_turn_client_environment_from_vars(
-            &config.config_layer_stack,
-            &ws_target,
-            vars.clone(),
+    for disallowed in [&unverified_target, &ws_target, &AppServerTarget::Cloud] {
+        let called = Cell::new(false);
+        assert_eq!(
+            capture_turn_client_environment_with(&config.config_layer_stack, disallowed, || {
+                called.set(true);
+                vars.clone()
+            }),
+            None
+        );
+        assert!(!called.get(), "disallowed target must not invoke read_vars");
+    }
+
+    // Launch-vs-dotenv via reconstruct_launch_vars_os:
+    // BAR was "launch-bar" at launch and overwritten by .env to "dotenv-bar";
+    // FOO_ONE was absent at launch and added by .env.
+    let mut overrides = codex_arg0::LaunchEnvironmentOverrides::default();
+    overrides.record_before_set_var_with(std::ffi::OsStr::new("BAR"), |_| {
+        Some(std::ffi::OsString::from("launch-bar"))
+    });
+    overrides.record_before_set_var_with(std::ffi::OsStr::new("FOO_ONE"), |_| None);
+    let mutated = vec![
+        (
+            std::ffi::OsString::from("BAR"),
+            std::ffi::OsString::from("dotenv-bar"),
         ),
-        None
-    );
-    assert_eq!(
-        capture_turn_client_environment_from_vars(
-            &config.config_layer_stack,
-            &AppServerTarget::Cloud,
-            vars,
+        (
+            std::ffi::OsString::from("FOO_ONE"),
+            std::ffi::OsString::from("dotenv-foo"),
         ),
-        None
+    ];
+    let launch_captured =
+        capture_turn_client_environment_with(&config.config_layer_stack, &verified_target, || {
+            codex_arg0::reconstruct_launch_vars_os(mutated.into_iter(), &overrides)
+        })
+        .expect("configured patterns should return Some");
+    assert_eq!(
+        launch_captured.values,
+        [("BAR".to_string(), "launch-bar".to_string())]
+            .into_iter()
+            .collect()
     );
+
+    // Selected absent names only -> Some with empty values (distinct from disabled None).
+    std::fs::write(
+        temp_dir.path().join("config.toml"),
+        "[shell_environment_policy]\nforward_client_env = [\"MISSING_VAR\"]\n",
+    )?;
+    let absent_config = build_config(&temp_dir).await?;
+    let absent_captured = capture_turn_client_environment_with(
+        &absent_config.config_layer_stack,
+        &verified_target,
+        Vec::<(std::ffi::OsString, std::ffi::OsString)>::new,
+    )
+    .expect("selected absent names should return Some with empty values");
+    assert_eq!(absent_captured.patterns, vec!["MISSING_VAR".to_string()]);
+    assert!(absent_captured.values.is_empty());
+
     Ok(())
 }
 

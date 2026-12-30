@@ -96,6 +96,9 @@ pub use crate::path::AppServerPath;
 pub use crate::remote::RemoteAppServerClient;
 pub use crate::remote::RemoteAppServerConnectArgs;
 pub use crate::remote::RemoteAppServerEndpoint;
+pub use crate::remote_addr::ResolvedClientEndpoint;
+pub use crate::remote_addr::is_verified_local_daemon_endpoint;
+pub use crate::remote_addr::resolve_client_environment_endpoint;
 pub use crate::remote_addr::resolve_remote_addr;
 pub use crate::remote_addr::resolve_remote_endpoint;
 

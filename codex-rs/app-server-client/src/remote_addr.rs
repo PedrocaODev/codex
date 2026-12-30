@@ -133,6 +133,61 @@ fn read_remote_auth_token_from_env_var(env_var_name: &str) -> std::io::Result<St
     read_remote_auth_token_from_env_var_with(env_var_name, |name| std::env::var(name))
 }
 
+/// Result of resolving an external app-server endpoint for local client
+/// environment forwarding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedClientEndpoint {
+    /// Endpoint used for the actual connection. When `verified_local_daemon`
+    /// is `true`, on Unix this is the verified physical socket inside the
+    /// private shared daemon socket directory rather than the replaceable
+    /// rendezvous symlink.
+    pub endpoint: RemoteAppServerEndpoint,
+    /// Whether `endpoint` is a verified local Codex daemon Unix socket
+    /// eligible to receive a client launch environment snapshot.
+    pub verified_local_daemon: bool,
+}
+
+pub fn resolve_client_environment_endpoint(
+    endpoint: RemoteAppServerEndpoint,
+) -> ResolvedClientEndpoint {
+    match endpoint {
+        RemoteAppServerEndpoint::UnixSocket { socket_path } => {
+            if let Some(verified_path) = crate::verified_local_daemon_socket(socket_path.as_path())
+                .ok()
+                .flatten()
+            {
+                ResolvedClientEndpoint {
+                    endpoint: RemoteAppServerEndpoint::UnixSocket {
+                        socket_path: verified_path,
+                    },
+                    verified_local_daemon: true,
+                }
+            } else {
+                ResolvedClientEndpoint {
+                    endpoint: RemoteAppServerEndpoint::UnixSocket { socket_path },
+                    verified_local_daemon: false,
+                }
+            }
+        }
+        RemoteAppServerEndpoint::WebSocket { .. } => ResolvedClientEndpoint {
+            endpoint,
+            verified_local_daemon: false,
+        },
+    }
+}
+
+pub fn is_verified_local_daemon_endpoint(endpoint: &RemoteAppServerEndpoint) -> bool {
+    match endpoint {
+        RemoteAppServerEndpoint::UnixSocket { socket_path } => {
+            crate::verified_local_daemon_socket(socket_path.as_path())
+                .ok()
+                .flatten()
+                .is_some()
+        }
+        RemoteAppServerEndpoint::WebSocket { .. } => false,
+    }
+}
+
 #[cfg(test)]
 #[path = "remote_addr_tests.rs"]
 mod tests;

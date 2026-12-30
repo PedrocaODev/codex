@@ -438,50 +438,56 @@ impl AppServerTarget {
         }
     }
 
+    /// Whether this target is allowed to receive a client launch environment
+    /// snapshot (`TurnClientEnvironment`).
+    ///
+    /// On Windows, `Self::Remote` connects through `connect_remote_app_server`
+    /// rather than `connect_local_daemon`, so only `Embedded` and verified
+    /// `LocalDaemon` targets are eligible. On Unix, verified local daemon
+    /// endpoints are also eligible via `Self::Remote`.
     pub(crate) fn allows_client_environment(&self) -> bool {
-        matches!(
-            self,
-            Self::Embedded
-                | Self::LocalDaemon { .. }
-                | Self::Remote {
-                    endpoint: RemoteAppServerEndpoint::UnixSocket { .. }
-                }
-        )
+        match self {
+            Self::Embedded => true,
+            Self::Cloud => false,
+            Self::LocalDaemon { endpoint, .. } => {
+                codex_app_server_client::is_verified_local_daemon_endpoint(endpoint)
+            }
+            #[cfg(windows)]
+            Self::Remote { .. } => false,
+            #[cfg(not(windows))]
+            Self::Remote { endpoint } => {
+                codex_app_server_client::is_verified_local_daemon_endpoint(endpoint)
+            }
+        }
     }
 }
 
-#[cfg(test)]
-pub(crate) fn capture_turn_client_environment_from_vars(
+pub(crate) fn capture_turn_client_environment_with<F, I>(
     layers: &codex_config::ConfigLayerStack,
     target: &AppServerTarget,
-    vars: impl IntoIterator<Item = (String, String)>,
-) -> Option<codex_app_server_protocol::TurnClientEnvironment> {
+    read_vars: F,
+) -> Option<Arc<codex_app_server_protocol::TurnClientEnvironment>>
+where
+    F: FnOnce() -> I,
+    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+{
     if !target.allows_client_environment() {
         return None;
     }
     let patterns = codex_config::forward_client_env_patterns(layers);
-    codex_config::capture_client_environment(&patterns, vars).map(|captured| {
-        codex_app_server_protocol::TurnClientEnvironment {
+    codex_config::capture_client_environment_from_os(&patterns, read_vars).map(|captured| {
+        Arc::new(codex_app_server_protocol::TurnClientEnvironment {
             patterns: captured.patterns,
             values: captured.values,
-        }
+        })
     })
 }
 
 pub(crate) fn capture_turn_client_environment(
     layers: &codex_config::ConfigLayerStack,
     target: &AppServerTarget,
-) -> Option<codex_app_server_protocol::TurnClientEnvironment> {
-    if !target.allows_client_environment() {
-        return None;
-    }
-    let patterns = codex_config::forward_client_env_patterns(layers);
-    codex_config::capture_process_client_environment(&patterns).map(|captured| {
-        codex_app_server_protocol::TurnClientEnvironment {
-            patterns: captured.patterns,
-            values: captured.values,
-        }
-    })
+) -> Option<Arc<codex_app_server_protocol::TurnClientEnvironment>> {
+    capture_turn_client_environment_with(layers, target, codex_arg0::launch_environment_vars_os)
 }
 
 // TODO(jif) delete after 22/11/2026.

@@ -325,18 +325,17 @@ async fn prepare_control_socket_path(socket_path: &Path) -> IoResult<()> {
 pub fn verified_local_daemon_socket(socket_path: &Path) -> IoResult<Option<AbsolutePathBuf>> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-
-        let protected = protected_socket_path(socket_path)?;
-        if std::fs::read_link(socket_path).ok().as_deref() != Some(protected.as_path()) {
+        let Some(shared_dir) = verified_shared_daemon_socket_dir()? else {
             return Ok(None);
+        };
+        if is_verified_physical_daemon_socket(socket_path, &shared_dir) {
+            return AbsolutePathBuf::from_absolute_path(socket_path).map(Some);
         }
-        let directory = std::fs::symlink_metadata(codex_uds::shared_daemon_socket_directory()?)?;
-        // Match the daemon's bind-time check without creating or repairing the directory.
-        if directory.is_dir()
-            && directory.uid() == unsafe { libc::geteuid() }
-            && directory.mode() & 0o777 == 0o700
-        {
+        let Ok(link_target) = std::fs::read_link(socket_path) else {
+            return Ok(None);
+        };
+        let protected = protected_socket_path(socket_path)?;
+        if link_target == protected && is_verified_physical_daemon_socket(&protected, &shared_dir) {
             return AbsolutePathBuf::from_absolute_path(protected).map(Some);
         }
         Ok(None)
@@ -351,7 +350,47 @@ pub fn verified_local_daemon_socket(socket_path: &Path) -> IoResult<Option<Absol
 }
 
 #[cfg(unix)]
-fn protected_socket_path(rendezvous_path: &Path) -> IoResult<std::path::PathBuf> {
+fn verified_shared_daemon_socket_dir() -> IoResult<Option<std::path::PathBuf>> {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = codex_uds::shared_daemon_socket_directory()?;
+    let meta = match std::fs::symlink_metadata(&dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    // Match the daemon's bind-time check without creating or repairing the directory.
+    if meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && (meta.mode() & 0o777) == 0o700 {
+        Ok(Some(dir))
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(unix)]
+fn is_verified_physical_daemon_socket(path: &Path, shared_dir: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::fs::MetadataExt;
+
+    if path.parent() != Some(shared_dir) {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name.len() != 64 || !name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    meta.file_type().is_socket()
+        && meta.uid() == unsafe { libc::geteuid() }
+        && (meta.mode() & 0o077) == 0
+}
+
+#[cfg(unix)]
+pub(super) fn protected_socket_path(rendezvous_path: &Path) -> IoResult<std::path::PathBuf> {
     use sha2::Digest;
     use sha2::Sha256;
     use std::os::unix::ffi::OsStrExt;
