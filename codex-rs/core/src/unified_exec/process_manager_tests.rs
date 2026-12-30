@@ -1108,3 +1108,159 @@ async fn exec_server_params_for_request_overlays_client_env_and_preserves_path_w
     );
     assert!(params_remote.env_policy.is_none());
 }
+
+fn test_build_env_with_client_overlay(
+    policy: &ShellEnvironmentPolicy,
+    client_env: Option<&ClientLaunchEnvironment>,
+) -> HashMap<String, String> {
+    let mut env = HashMap::from([
+        ("HOME".to_string(), "/daemon-home".to_string()),
+        ("PATH".to_string(), "/daemon/bin:/usr/bin".to_string()),
+        ("SECRET_TOKEN".to_string(), "daemon-secret".to_string()),
+        ("CLIENT_SET".to_string(), "daemon-stale".to_string()),
+        ("CLIENT_ABSENT".to_string(), "daemon-absent".to_string()),
+    ]);
+    env.retain(|key, _| !policy.exclude.iter().any(|pattern| pattern.matches(key)));
+    for (key, value) in &policy.r#set {
+        env.insert(key.clone(), value.clone());
+    }
+    if let Some(client_env) = client_env {
+        env.retain(|key, _| !client_env.matches_selected(key));
+        for (key, value) in client_env.values() {
+            env.insert(key.clone(), value.clone());
+        }
+    }
+    env
+}
+
+#[test]
+fn build_unified_exec_launch_env_native_non_v2_builds_env_once_without_exec_server_config() {
+    let policy = ShellEnvironmentPolicy {
+        exclude: vec![
+            codex_protocol::config_types::EnvironmentVariablePattern::new_case_insensitive(
+                "SECRET_*",
+            ),
+        ],
+        r#set: HashMap::from([("POLICY_KEY".to_string(), "policy-val".to_string())]),
+        ..Default::default()
+    };
+    let client_env = ClientLaunchEnvironment::from_pattern_strings(
+        ["CLIENT_SET", "CLIENT_ABSENT", "PATH"],
+        [
+            ("CLIENT_SET".to_string(), "client-val".to_string()),
+            ("PATH".to_string(), "/client/bin".to_string()),
+        ],
+    );
+
+    let mut calls = 0usize;
+    let (env, exec_server_env_config) = build_unified_exec_launch_env_with(
+        &policy,
+        Some(&client_env),
+        /*uses_exec_server*/ false,
+        |p, c| {
+            calls += 1;
+            test_build_env_with_client_overlay(p, c)
+        },
+    );
+
+    assert_eq!(calls, 1);
+    assert!(exec_server_env_config.is_none());
+    assert_eq!(env.get("HOME").map(String::as_str), Some("/daemon-home"));
+    assert_eq!(env.get("PATH").map(String::as_str), Some("/client/bin"));
+    assert_eq!(
+        env.get("CLIENT_SET").map(String::as_str),
+        Some("client-val")
+    );
+    assert_eq!(
+        env.get("POLICY_KEY").map(String::as_str),
+        Some("policy-val")
+    );
+    assert!(!env.contains_key("SECRET_TOKEN"));
+    assert!(!env.contains_key("CLIENT_ABSENT"));
+}
+
+#[test]
+fn build_unified_exec_launch_env_local_v2_builds_local_policy_and_client_overlay_envs() {
+    let policy = ShellEnvironmentPolicy {
+        exclude: vec![
+            codex_protocol::config_types::EnvironmentVariablePattern::new_case_insensitive(
+                "SECRET_*",
+            ),
+        ],
+        r#set: HashMap::from([("POLICY_KEY".to_string(), "policy-val".to_string())]),
+        ..Default::default()
+    };
+    let client_env = ClientLaunchEnvironment::from_pattern_strings(
+        ["CLIENT_SET", "CLIENT_ABSENT", "PATH"],
+        [
+            ("CLIENT_SET".to_string(), "client-val".to_string()),
+            ("PATH".to_string(), "/client/bin".to_string()),
+        ],
+    );
+
+    let mut calls = 0usize;
+    let (env, exec_server_env_config) = build_unified_exec_launch_env_with(
+        &policy,
+        Some(&client_env),
+        /*uses_exec_server*/ true,
+        |p, c| {
+            calls += 1;
+            test_build_env_with_client_overlay(p, c)
+        },
+    );
+
+    assert_eq!(calls, 2);
+    let cfg = exec_server_env_config.expect("local V2 should include exec_server_env_config");
+    assert!(cfg.preserve_path_override_with_shell_snapshot);
+    assert!(cfg.policy.exclude.contains(&"CLIENT_SET".to_string()));
+    assert!(cfg.policy.exclude.contains(&"CLIENT_ABSENT".to_string()));
+    assert!(cfg.policy.exclude.contains(&"PATH".to_string()));
+    assert_eq!(
+        cfg.local_policy_env.get("HOME").map(String::as_str),
+        Some("/daemon-home")
+    );
+    assert!(!cfg.local_policy_env.contains_key("CLIENT_SET"));
+    assert!(!cfg.local_policy_env.contains_key("CLIENT_ABSENT"));
+    assert!(!cfg.local_policy_env.contains_key("PATH"));
+    assert_eq!(
+        env.get("CLIENT_SET").map(String::as_str),
+        Some("client-val")
+    );
+    assert_eq!(env.get("PATH").map(String::as_str), Some("/client/bin"));
+    assert!(!env.contains_key("CLIENT_ABSENT"));
+}
+
+#[test]
+fn build_unified_exec_launch_env_remote_builds_once_without_client_overlay() {
+    let policy = ShellEnvironmentPolicy {
+        exclude: vec![
+            codex_protocol::config_types::EnvironmentVariablePattern::new_case_insensitive(
+                "SECRET_*",
+            ),
+        ],
+        r#set: HashMap::from([("POLICY_KEY".to_string(), "policy-val".to_string())]),
+        ..Default::default()
+    };
+
+    let mut calls = 0usize;
+    let (env, exec_server_env_config) = build_unified_exec_launch_env_with(
+        &policy,
+        /*turn_client_env*/ None,
+        /*uses_exec_server*/ true,
+        |p, c| {
+            calls += 1;
+            assert!(c.is_none());
+            test_build_env_with_client_overlay(p, c)
+        },
+    );
+
+    assert_eq!(calls, 1);
+    let cfg = exec_server_env_config.expect("remote V2 should include exec_server_env_config");
+    assert!(!cfg.preserve_path_override_with_shell_snapshot);
+    assert_eq!(env, cfg.local_policy_env);
+    assert_eq!(
+        env.get("PATH").map(String::as_str),
+        Some("/daemon/bin:/usr/bin")
+    );
+    assert!(!cfg.policy.exclude.contains(&"PATH".to_string()));
+}

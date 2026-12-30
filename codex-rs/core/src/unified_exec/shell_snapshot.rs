@@ -6,8 +6,10 @@ use codex_exec_server::FileSystemSandboxContext;
 use codex_exec_server::ShellInfo;
 use codex_exec_server::ShellSnapshotRequest;
 use codex_features::Feature;
+use codex_protocol::config_types::EnvironmentVariablePattern;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::sandbox::SandboxOverride;
+use codex_protocol::shell_environment::ClientLaunchEnvironment;
 use codex_sandboxing::SandboxManager;
 use codex_sandboxing::SandboxablePreference;
 use codex_tools::ToolName;
@@ -16,7 +18,7 @@ use uuid::Uuid;
 
 use super::UnifiedExecContext;
 use super::process_manager::apply_unified_exec_env;
-use super::process_manager::exec_env_policy_from_shell_policy;
+use super::process_manager::exec_env_policy_from_shell_policy_with_selected_patterns;
 use crate::config::NetworkProxySpec;
 use crate::exec_env::CODEX_THREAD_ID_ENV_VAR;
 use crate::exec_env::inject_apply_patch_env;
@@ -65,6 +67,9 @@ impl Session {
         }
 
         let environments = step_context.environments.clone();
+        let selected_client_env_patterns = prewarm_selected_client_env_patterns(
+            step_context.turn.client_launch_environment.as_ref(),
+        );
         let session = Arc::clone(self);
         Some(AbortOnDropHandle::new(tokio::spawn(async move {
             for environment in environments.turn_environments() {
@@ -134,8 +139,9 @@ impl Session {
                     // speculative work through tool approvals or exec-policy bypass.
                     argv: shell.derive_exec_args("", /*use_login_shell*/ true),
                     cwd: environment.cwd().clone(),
-                    env_policy: Some(exec_env_policy_from_shell_policy(
+                    env_policy: Some(exec_env_policy_from_shell_policy_with_selected_patterns(
                         environment.shell_environment_policy(),
+                        &selected_client_env_patterns,
                     )),
                     shell_snapshot: Some(ShellSnapshotRequest {
                         scope_id: format!(
@@ -195,4 +201,92 @@ pub(super) fn shell_snapshot_request(
             path: shell.shell_path.to_string_lossy().into_owned(),
         },
     })
+}
+
+fn prewarm_selected_client_env_patterns(
+    client_env: Option<&ClientLaunchEnvironment>,
+) -> Vec<EnvironmentVariablePattern> {
+    client_env
+        .filter(|env| !env.is_empty_selection())
+        .map(|env| env.selected_patterns().to_vec())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::unified_exec::process_manager::exec_env_policy_from_shell_policy_with_client_env;
+    use codex_protocol::config_types::ShellEnvironmentPolicy;
+    use codex_protocol::config_types::ShellEnvironmentPolicyInherit;
+    use pretty_assertions::assert_eq;
+
+    #[test]
+    fn prewarm_env_policy_matches_execution_policy_without_capturing_client_values() {
+        let shell_policy = ShellEnvironmentPolicy {
+            inherit: ShellEnvironmentPolicyInherit::All,
+            ignore_default_excludes: false,
+            exclude: vec![EnvironmentVariablePattern::new_case_insensitive(
+                "LOCAL_EXCL",
+            )],
+            r#set: HashMap::from([("EXPLICIT_SET".to_string(), "1".to_string())]),
+            include_only: vec![EnvironmentVariablePattern::new_case_insensitive("PATH")],
+            ..Default::default()
+        };
+
+        // Disabled forwarding: `None`
+        let none_patterns = prewarm_selected_client_env_patterns(/*client_env*/ None);
+        assert!(none_patterns.is_empty());
+        assert_eq!(
+            exec_env_policy_from_shell_policy_with_selected_patterns(&shell_policy, &none_patterns),
+            exec_env_policy_from_shell_policy_with_client_env(
+                &shell_policy,
+                /*client_env*/ None
+            )
+        );
+
+        // Disabled forwarding: empty selection
+        let empty_client_env = ClientLaunchEnvironment::default();
+        let empty_patterns = prewarm_selected_client_env_patterns(Some(&empty_client_env));
+        assert!(empty_patterns.is_empty());
+        assert_eq!(
+            exec_env_policy_from_shell_policy_with_selected_patterns(
+                &shell_policy,
+                &empty_patterns
+            ),
+            exec_env_policy_from_shell_policy_with_client_env(
+                &shell_policy,
+                Some(&empty_client_env)
+            )
+        );
+
+        // Enabled forwarding: exact + glob patterns with sensitive client values
+        let secret_a = "super-secret-token-a";
+        let secret_b = "super-secret-token-b";
+        let client_env = ClientLaunchEnvironment::new(
+            vec![
+                EnvironmentVariablePattern::new_case_insensitive("EXAMPLE_CONTEXT_ID"),
+                EnvironmentVariablePattern::new_case_insensitive("CTX_*"),
+            ],
+            [
+                ("EXAMPLE_CONTEXT_ID".to_string(), secret_a.to_string()),
+                ("CTX_TOKEN".to_string(), secret_b.to_string()),
+            ],
+        );
+        let selected_patterns = prewarm_selected_client_env_patterns(Some(&client_env));
+        let policy = exec_env_policy_from_shell_policy_with_selected_patterns(
+            &shell_policy,
+            &selected_patterns,
+        );
+        assert_eq!(
+            policy,
+            exec_env_policy_from_shell_policy_with_client_env(&shell_policy, Some(&client_env))
+        );
+
+        let patterns_debug = format!("{selected_patterns:?}");
+        let policy_debug = format!("{policy:?}");
+        assert!(!patterns_debug.contains(secret_a));
+        assert!(!patterns_debug.contains(secret_b));
+        assert!(!policy_debug.contains(secret_a));
+        assert!(!policy_debug.contains(secret_b));
+    }
 }

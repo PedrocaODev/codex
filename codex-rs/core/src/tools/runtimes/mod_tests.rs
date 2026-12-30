@@ -2087,3 +2087,514 @@ fn maybe_wrap_shell_lc_with_snapshot_and_client_env_preserves_client_env_and_uns
         "client-secret-1|unset|client-secret-2|unset|policy-wins|/client/bin:/usr/bin:/bin"
     );
 }
+
+#[test]
+fn maybe_wrap_shell_lc_with_snapshot_and_client_env_bounds_broad_glob_wrapper() {
+    let dir = tempdir().expect("create temp dir");
+    let snapshot_path = dir.path().join("snapshot.sh");
+
+    let mut snapshot_lines = vec!["# Snapshot file".to_string()];
+    let mut snapshot_exported_keys = Vec::new();
+    let mut client_values = Vec::new();
+    let mut env = HashMap::new();
+
+    for i in 0..300 {
+        let live_key = format!("MATCH_{i:03}");
+        snapshot_lines.push(format!("export {live_key}='rc-stale-{i}'"));
+        snapshot_exported_keys.push(live_key.clone());
+        let val = format!("v{i}");
+        client_values.push((live_key.clone(), val.clone()));
+        env.insert(live_key, val);
+
+        let captured_key = format!("MATCH_CAPTURED_{i:03}");
+        snapshot_lines.push(format!("export {captured_key}='rc-captured-{i}'"));
+        snapshot_exported_keys.push(captured_key);
+    }
+
+    let special_value = "line1\nline2 'sq' \"dq\" $(echo nope) `echo nope` \\bs";
+    snapshot_lines.push("export EXACT_MISSING='rc-exact-missing'".to_string());
+    snapshot_lines.push("export MATCH_EMPTY='rc-empty'".to_string());
+    snapshot_lines.push("export MATCH_SPECIAL='rc-special'".to_string());
+    snapshot_lines.push("export SNAPSHOT_ONLY='keep-from-snapshot'".to_string());
+    snapshot_lines.push("export POLICY_SET_VAR='rc-policy-stale'".to_string());
+    snapshot_lines.push("snapshot_helper() { printf 'helper-ok'; }".to_string());
+    snapshot_lines
+        .push("if [ -n \"${BASH_VERSION-}\" ]; then export -f snapshot_helper; fi".to_string());
+    snapshot_exported_keys.extend([
+        "EXACT_MISSING".to_string(),
+        "MATCH_EMPTY".to_string(),
+        "MATCH_SPECIAL".to_string(),
+        "SNAPSHOT_ONLY".to_string(),
+        "POLICY_SET_VAR".to_string(),
+    ]);
+    std::fs::write(&snapshot_path, snapshot_lines.join("\n")).expect("write snapshot");
+
+    client_values.push(("MATCH_EMPTY".to_string(), String::new()));
+    client_values.push(("MATCH_SPECIAL".to_string(), special_value.to_string()));
+    env.insert("MATCH_EMPTY".to_string(), String::new());
+    env.insert("MATCH_SPECIAL".to_string(), special_value.to_string());
+    env.insert("POLICY_SET_VAR".to_string(), "policy-wins".to_string());
+    env.insert(
+        "PATH".to_string(),
+        std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()),
+    );
+
+    let client_env =
+        ClientLaunchEnvironment::from_pattern_strings(["MATCH_*", "EXACT_MISSING"], client_values);
+    let explicit_env_overrides =
+        HashMap::from([("POLICY_SET_VAR".to_string(), "policy-wins".to_string())]);
+
+    let child_script = r#"
+i=0
+while [ "$i" -lt 300 ]; do
+  k=$(printf 'MATCH_%03d' "$i")
+  eval "val=\${$k-UNSET}"
+  if [ "$val" != "v$i" ]; then
+    printf 'BAD_LIVE:%s=%s\n' "$k" "$val"
+    exit 1
+  fi
+  ck=$(printf 'MATCH_CAPTURED_%03d' "$i")
+  eval "cset=\${$ck+SET}"
+  if [ -n "$cset" ]; then
+    printf 'BAD_CAPTURED:%s\n' "$ck"
+    exit 1
+  fi
+  i=$((i + 1))
+done
+if [ -n "${EXACT_MISSING+SET}" ]; then
+  printf 'BAD_EXACT_MISSING\n'
+  exit 1
+fi
+if [ "${MATCH_EMPTY+SET}" != "SET" ] || [ -n "${MATCH_EMPTY}" ]; then
+  printf 'BAD_MATCH_EMPTY\n'
+  exit 1
+fi
+printf 'SPECIAL=%s\n' "${MATCH_SPECIAL}"
+printf 'SNAPSHOT_ONLY=%s\n' "${SNAPSHOT_ONLY-UNSET}"
+printf 'POLICY_SET_VAR=%s\n' "${POLICY_SET_VAR-UNSET}"
+if [ -n "${BASH_VERSION-}" ] && [ -z "${POSIXLY_CORRECT-}" ]; then
+  printf 'HELPER='
+  snapshot_helper
+  printf '\n'
+else
+  printf 'HELPER=helper-ok\n'
+fi
+if env | grep -q '^__CODEX_SNAPSHOT_CLIENT_'; then
+  printf 'LEAKED_ENV\n'
+  exit 1
+fi
+if set | grep -q '^__CODEX_SNAPSHOT_CLIENT_'; then
+  printf 'LEAKED_SET\n'
+  exit 1
+fi
+if command -v __codex_snapshot_client_match >/dev/null 2>&1; then
+  printf 'LEAKED_FN\n'
+  exit 1
+fi
+printf 'ALL_OK\n'
+"#;
+
+    let mut shells = vec![(ShellType::Bash, "/bin/bash"), (ShellType::Sh, "/bin/sh")];
+    if Path::new("/bin/zsh").exists() {
+        shells.push((ShellType::Zsh, "/bin/zsh"));
+    }
+
+    for (shell_type, shell_path) in shells {
+        let (session_shell, shell_snapshot) =
+            shell_with_snapshot(shell_type.clone(), shell_path, snapshot_path.abs());
+        let command = vec![
+            shell_path.to_string(),
+            "-lc".to_string(),
+            child_script.to_string(),
+        ];
+
+        let rewritten = maybe_wrap_shell_lc_with_snapshot_and_client_env(
+            &command,
+            &session_shell,
+            Some(&shell_snapshot),
+            &explicit_env_overrides,
+            &env,
+            &RuntimePathPrepends::default(),
+            &snapshot_exported_keys,
+            Some(&client_env),
+        );
+
+        assert!(
+            rewritten[2].len() < 16 * 1024,
+            "{shell_type:?} wrapper too large: {} bytes",
+            rewritten[2].len()
+        );
+        let joined_argv = rewritten.join("\n");
+        for forbidden in ["v0", "v299", "line1\nline2", "policy-wins"] {
+            assert!(
+                !joined_argv.contains(forbidden),
+                "{shell_type:?} argv leaked {forbidden:?}"
+            );
+        }
+
+        let output = Command::new(&rewritten[0])
+            .args(&rewritten[1..])
+            .env_clear()
+            .envs(&env)
+            .output()
+            .expect("run rewritten command");
+        assert!(
+            output.status.success(),
+            "{shell_type:?} command failed: status={:?}, stdout={}, stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let expected = format!(
+            "SPECIAL={special_value}\nSNAPSHOT_ONLY=keep-from-snapshot\nPOLICY_SET_VAR=policy-wins\nHELPER=helper-ok\nALL_OK\n"
+        );
+        assert_eq!(stdout, expected, "{shell_type:?} unexpected stdout");
+    }
+}
+
+#[test]
+fn maybe_wrap_shell_lc_with_snapshot_and_client_env_handles_xtrace_nounset_and_readonly() {
+    let dir = tempdir().expect("create temp dir");
+    let snapshot_path = dir.path().join("snapshot.sh");
+    std::fs::write(
+        &snapshot_path,
+        "# Snapshot file\nexport MATCH_RO='ro-same'\nreadonly MATCH_RO\nexport MATCH_UNSET='rc-unset'\n",
+    )
+    .expect("write snapshot");
+
+    let client_env = ClientLaunchEnvironment::from_pattern_strings(
+        ["MATCH_*"],
+        [
+            ("MATCH_RO".to_string(), "ro-same".to_string()),
+            ("MATCH_EMPTY".to_string(), String::new()),
+            (
+                "MATCH_SECRET".to_string(),
+                "xtrace-secret-value".to_string(),
+            ),
+        ],
+    );
+    let mut env = HashMap::from([
+        ("MATCH_RO".to_string(), "ro-same".to_string()),
+        ("MATCH_EMPTY".to_string(), String::new()),
+        (
+            "MATCH_SECRET".to_string(),
+            "xtrace-secret-value".to_string(),
+        ),
+        (
+            "PATH".to_string(),
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()),
+        ),
+    ]);
+    // Enable nounset and xtrace via BASH_ENV / ENV? No, pass `set -xu;` in the outer
+    // environment via `BASH_ENV` so it is active before capture/restore in bash,
+    // and also test `set -u` in the user script.
+    let bash_env_path = dir.path().join("bash_env.sh");
+    std::fs::write(&bash_env_path, "set -xu\n").expect("write bash_env");
+    env.insert(
+        "BASH_ENV".to_string(),
+        bash_env_path.to_string_lossy().into_owned(),
+    );
+
+    let (session_shell, shell_snapshot) =
+        shell_with_snapshot(ShellType::Bash, "/bin/bash", snapshot_path.abs());
+    let command = vec![
+        "/bin/bash".to_string(),
+        "-lc".to_string(),
+        "set -u; printf '%s|%s|%s' \"$MATCH_RO\" \"$MATCH_EMPTY\" \"${MATCH_UNSET-unset}\""
+            .to_string(),
+    ];
+
+    let rewritten = maybe_wrap_shell_lc_with_snapshot_and_client_env(
+        &command,
+        &session_shell,
+        Some(&shell_snapshot),
+        &HashMap::new(),
+        &env,
+        &RuntimePathPrepends::default(),
+        &[],
+        Some(&client_env),
+    );
+
+    let output = Command::new(&rewritten[0])
+        .args(&rewritten[1..])
+        .env_clear()
+        .envs(&env)
+        .output()
+        .expect("run xtrace/nounset/readonly command");
+    assert!(
+        output.status.success(),
+        "command failed: status={:?}, stdout={}, stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "ro-same||unset");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("xtrace-secret-value"),
+        "client value leaked into xtrace stderr: {stderr}"
+    );
+}
+
+#[test]
+fn maybe_wrap_shell_lc_with_snapshot_and_client_env_preserves_and_unsets_ifs_under_wildcard() {
+    let dir = tempdir().expect("create temp dir");
+    let snapshot_path = dir.path().join("snapshot.sh");
+    std::fs::write(
+        &snapshot_path,
+        "# Snapshot file\nexport IFS=','\nexport SNAPSHOT_ONLY='from-snapshot'\n",
+    )
+    .expect("write snapshot");
+    let snapshot_quoted = shell_single_quote(&snapshot_path.to_string_lossy());
+    let path_value = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
+
+    let bash_nounset_path = dir.path().join("bash_nounset.sh");
+    std::fs::write(&bash_nounset_path, "set -u\n").expect("write bash_nounset");
+    let zsh_nounset_dir = dir.path().join("zdotdir_nounset");
+    std::fs::create_dir_all(&zsh_nounset_dir).expect("create zdotdir_nounset");
+    std::fs::write(zsh_nounset_dir.join(".zshenv"), "set -u\n").expect("write .zshenv");
+
+    let mut shells = vec![(ShellType::Bash, "/bin/bash"), (ShellType::Sh, "/bin/sh")];
+    if Path::new("/bin/zsh").exists() {
+        shells.push((ShellType::Zsh, "/bin/zsh"));
+    }
+
+    for (shell_type, shell_path) in shells {
+        let (session_shell, shell_snapshot) =
+            shell_with_snapshot(shell_type.clone(), shell_path, snapshot_path.abs());
+
+        // 1. Exported IFS=":" under pattern ["*"] against snapshot `export IFS=","`.
+        let client_env_with_ifs = ClientLaunchEnvironment::from_pattern_strings(
+            ["*"],
+            [
+                ("IFS".to_string(), ":".to_string()),
+                ("PATH".to_string(), path_value.clone()),
+            ],
+        );
+        let (capture, restore) =
+            build_client_env_exports(shell_type.clone(), Some(&client_env_with_ifs));
+        let in_shell_preserve_script = format!(
+            "export IFS=':'\n{capture}\nif . '{snapshot_quoted}' >/dev/null 2>&1; then :; fi\n{restore}\nprintf '%s|%s' \"${{IFS-UNSET}}\" \"$(printenv IFS 2>/dev/null || printf UNSET)\""
+        );
+        let preserve_output = Command::new(shell_path)
+            .args(["-c", &in_shell_preserve_script])
+            .env_clear()
+            .env("PATH", &path_value)
+            .output()
+            .expect("run in-shell IFS preserve probe");
+        assert!(
+            preserve_output.status.success(),
+            "{shell_type:?} in-shell IFS preserve failed: status={:?}, stdout={}, stderr={}",
+            preserve_output.status,
+            String::from_utf8_lossy(&preserve_output.stdout),
+            String::from_utf8_lossy(&preserve_output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&preserve_output.stdout),
+            ":|:",
+            "{shell_type:?} should preserve exported IFS=':' (not '\\n' or ',')"
+        );
+
+        let env_with_ifs = HashMap::from([
+            ("IFS".to_string(), ":".to_string()),
+            ("PATH".to_string(), path_value.clone()),
+        ]);
+        let probe_cmd = vec![
+            shell_path.to_string(),
+            "-lc".to_string(),
+            "printf '%s|%s' \"${IFS-UNSET}\" \"$(printenv IFS 2>/dev/null || printf UNSET)\""
+                .to_string(),
+        ];
+        let rewritten_with_ifs = maybe_wrap_shell_lc_with_snapshot_and_client_env(
+            &probe_cmd,
+            &session_shell,
+            Some(&shell_snapshot),
+            &HashMap::new(),
+            &env_with_ifs,
+            &RuntimePathPrepends::default(),
+            &[],
+            Some(&client_env_with_ifs),
+        );
+        if matches!(shell_type, ShellType::Bash | ShellType::Zsh) {
+            assert!(
+                rewritten_with_ifs[2].contains("__CODEX_SNAPSHOT_CLIENT_KEYS=()"),
+                "{shell_type:?} should use indexed array for __CODEX_SNAPSHOT_CLIENT_KEYS"
+            );
+            assert!(
+                rewritten_with_ifs[2].contains("\"${#__CODEX_SNAPSHOT_CLIENT_KEYS[@]}\""),
+                "{shell_type:?} should guard array iteration for set -u"
+            );
+        }
+        let wrapped_with_ifs_output = Command::new(&rewritten_with_ifs[0])
+            .args(&rewritten_with_ifs[1..])
+            .env_clear()
+            .envs(&env_with_ifs)
+            .output()
+            .expect("run wrapped IFS preserve probe");
+        assert!(
+            wrapped_with_ifs_output.status.success(),
+            "{shell_type:?} wrapped IFS preserve failed: status={:?}, stdout={}, stderr={}",
+            wrapped_with_ifs_output.status,
+            String::from_utf8_lossy(&wrapped_with_ifs_output.stdout),
+            String::from_utf8_lossy(&wrapped_with_ifs_output.stderr)
+        );
+        let wrapped_with_ifs_stdout = String::from_utf8_lossy(&wrapped_with_ifs_output.stdout);
+        let (child_ifs, child_env_ifs) = wrapped_with_ifs_stdout
+            .split_once('|')
+            .expect("expected pipe-delimited IFS probe output");
+        assert_ne!(
+            child_ifs, ",",
+            "{shell_type:?} child IFS leaked snapshot ','"
+        );
+        assert_ne!(child_ifs, "\n", "{shell_type:?} child IFS leaked '\\n'");
+        assert_ne!(
+            child_env_ifs, ",",
+            "{shell_type:?} child env IFS leaked snapshot ','"
+        );
+        assert_ne!(
+            child_env_ifs, "\n",
+            "{shell_type:?} child env IFS leaked '\\n'"
+        );
+
+        // 2. Absent IFS under pattern ["*"] against snapshot `export IFS=","`.
+        let client_env_without_ifs = ClientLaunchEnvironment::from_pattern_strings(
+            ["*"],
+            [("PATH".to_string(), path_value.clone())],
+        );
+        let (capture_absent, restore_absent) =
+            build_client_env_exports(shell_type.clone(), Some(&client_env_without_ifs));
+        let in_shell_unset_script = format!(
+            "unset IFS\n{capture_absent}\nif . '{snapshot_quoted}' >/dev/null 2>&1; then :; fi\n{restore_absent}\nprintf '%s|%s' \"${{IFS+SET}}\" \"$(printenv IFS 2>/dev/null || printf UNSET)\""
+        );
+        let unset_output = Command::new(shell_path)
+            .args(["-c", &in_shell_unset_script])
+            .env_clear()
+            .env("PATH", &path_value)
+            .output()
+            .expect("run in-shell IFS unset probe");
+        assert!(
+            unset_output.status.success(),
+            "{shell_type:?} in-shell IFS unset failed: status={:?}, stdout={}, stderr={}",
+            unset_output.status,
+            String::from_utf8_lossy(&unset_output.stdout),
+            String::from_utf8_lossy(&unset_output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&unset_output.stdout),
+            "|UNSET",
+            "{shell_type:?} should unset snapshot's exported IFS when absent from client env"
+        );
+
+        let env_without_ifs = HashMap::from([("PATH".to_string(), path_value.clone())]);
+        let rewritten_without_ifs = maybe_wrap_shell_lc_with_snapshot_and_client_env(
+            &probe_cmd,
+            &session_shell,
+            Some(&shell_snapshot),
+            &HashMap::new(),
+            &env_without_ifs,
+            &RuntimePathPrepends::default(),
+            &[],
+            Some(&client_env_without_ifs),
+        );
+        let wrapped_without_ifs_output = Command::new(&rewritten_without_ifs[0])
+            .args(&rewritten_without_ifs[1..])
+            .env_clear()
+            .envs(&env_without_ifs)
+            .output()
+            .expect("run wrapped IFS unset probe");
+        assert!(
+            wrapped_without_ifs_output.status.success(),
+            "{shell_type:?} wrapped IFS unset failed: status={:?}, stdout={}, stderr={}",
+            wrapped_without_ifs_output.status,
+            String::from_utf8_lossy(&wrapped_without_ifs_output.stdout),
+            String::from_utf8_lossy(&wrapped_without_ifs_output.stderr)
+        );
+        let wrapped_without_ifs_stdout =
+            String::from_utf8_lossy(&wrapped_without_ifs_output.stdout);
+        let (child_ifs, child_env_ifs) = wrapped_without_ifs_stdout
+            .split_once('|')
+            .expect("expected pipe-delimited IFS probe output");
+        assert_ne!(
+            child_ifs, ",",
+            "{shell_type:?} child IFS leaked snapshot ','"
+        );
+        assert_eq!(
+            child_env_ifs, "UNSET",
+            "{shell_type:?} child env IFS should be unset"
+        );
+
+        // 3. Empty matched client keys under `set -u` (pattern matching nothing).
+        let empty_match_client_env = ClientLaunchEnvironment::from_pattern_strings(
+            ["NO_SUCH_KEY_*"],
+            Vec::<(String, String)>::new(),
+        );
+        let (capture_empty, restore_empty) =
+            build_client_env_exports(shell_type.clone(), Some(&empty_match_client_env));
+        let in_shell_nounset_script = format!(
+            "set -u\n{capture_empty}\nif . '{snapshot_quoted}' >/dev/null 2>&1; then :; fi\n{restore_empty}\nprintf 'OK:%s' \"${{SNAPSHOT_ONLY}}\""
+        );
+        let nounset_direct_output = Command::new(shell_path)
+            .args(["-c", &in_shell_nounset_script])
+            .env_clear()
+            .env("PATH", &path_value)
+            .output()
+            .expect("run in-shell empty-keys nounset probe");
+        assert!(
+            nounset_direct_output.status.success(),
+            "{shell_type:?} in-shell empty-keys nounset failed: status={:?}, stdout={}, stderr={}",
+            nounset_direct_output.status,
+            String::from_utf8_lossy(&nounset_direct_output.stdout),
+            String::from_utf8_lossy(&nounset_direct_output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&nounset_direct_output.stdout),
+            "OK:from-snapshot"
+        );
+
+        let mut env_nounset = HashMap::from([("PATH".to_string(), path_value.clone())]);
+        if shell_type == ShellType::Bash {
+            env_nounset.insert(
+                "BASH_ENV".to_string(),
+                bash_nounset_path.to_string_lossy().into_owned(),
+            );
+        } else if shell_type == ShellType::Zsh {
+            env_nounset.insert(
+                "ZDOTDIR".to_string(),
+                zsh_nounset_dir.to_string_lossy().into_owned(),
+            );
+        }
+        let nounset_cmd = vec![
+            shell_path.to_string(),
+            "-lc".to_string(),
+            "set -u; printf 'OK:%s' \"${SNAPSHOT_ONLY}\"".to_string(),
+        ];
+        let rewritten_nounset = maybe_wrap_shell_lc_with_snapshot_and_client_env(
+            &nounset_cmd,
+            &session_shell,
+            Some(&shell_snapshot),
+            &HashMap::new(),
+            &env_nounset,
+            &RuntimePathPrepends::default(),
+            &[],
+            Some(&empty_match_client_env),
+        );
+        let nounset_wrapped_output = Command::new(&rewritten_nounset[0])
+            .args(&rewritten_nounset[1..])
+            .env_clear()
+            .envs(&env_nounset)
+            .output()
+            .expect("run wrapped empty-keys nounset probe");
+        assert!(
+            nounset_wrapped_output.status.success(),
+            "{shell_type:?} wrapped empty-keys nounset failed: status={:?}, stdout={}, stderr={}",
+            nounset_wrapped_output.status,
+            String::from_utf8_lossy(&nounset_wrapped_output.stdout),
+            String::from_utf8_lossy(&nounset_wrapped_output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&nounset_wrapped_output.stdout),
+            "OK:from-snapshot"
+        );
+    }
+}

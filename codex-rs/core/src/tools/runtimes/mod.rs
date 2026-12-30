@@ -28,6 +28,7 @@ use codex_network_proxy::PROXY_GIT_SSH_COMMAND_ENV_KEY;
 pub(crate) use codex_network_proxy::is_managed_proxy_env_var;
 pub(crate) use codex_network_proxy::strip_managed_proxy_env;
 use codex_protocol::shell_environment::ClientLaunchEnvironment;
+use codex_protocol::shell_environment::NON_INHERITABLE_ENV_VARS;
 use codex_protocol::shell_environment::is_non_inheritable_env_var;
 use codex_shell_command::shell_snapshot::SNAPSHOT_BROKERED_UNSET_ENV_PREFIX;
 use codex_shell_command::shell_snapshot::SNAPSHOT_BROKERED_VALUE_ENV_PREFIX;
@@ -313,7 +314,7 @@ pub(crate) fn maybe_wrap_shell_lc_with_snapshot_and_client_env(
     explicit_env_overrides: &HashMap<String, String>,
     env: &HashMap<String, String>,
     runtime_path_prepends: &RuntimePathPrepends,
-    snapshot_exported_keys: &[String],
+    _snapshot_exported_keys: &[String],
     client_env: Option<&ClientLaunchEnvironment>,
 ) -> Vec<String> {
     if cfg!(windows) {
@@ -377,40 +378,14 @@ pub(crate) fn maybe_wrap_shell_lc_with_snapshot_and_client_env(
         }
     }
     let client_env = client_env.filter(|env| !env.is_empty_selection());
-    let exact_client_patterns: Vec<String> = client_env
-        .map(|client_env| {
-            client_env
-                .selected_patterns()
-                .iter()
-                .map(ToString::to_string)
-                .filter(|pattern| {
-                    !pattern.contains('*')
-                        && !pattern.contains('?')
-                        && is_valid_shell_variable_name(pattern)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut restore_keys = vec![
+    let restore_keys = [
         CODEX_PERMISSION_PROFILE_ENV_VAR,
         CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS_ENV_VAR,
         PLUGIN_METRICS_OUTPUT_ENV_VAR,
         CODEX_TOOL_CALL_ID_ENV_VAR,
     ];
-    if let Some(client_env) = client_env {
-        restore_keys.extend(
-            env.keys()
-                .map(String::as_str)
-                .filter(|key| client_env.matches_selected(key)),
-        );
-        restore_keys.extend(
-            snapshot_exported_keys
-                .iter()
-                .map(String::as_str)
-                .filter(|key| client_env.matches_selected(key)),
-        );
-        restore_keys.extend(exact_client_patterns.iter().map(String::as_str));
-    }
+    let (client_captures, client_exports) =
+        build_client_env_exports(session_shell.shell_type.clone(), client_env);
     // Do not let a snapshot resurrect stale runtime state when it is inactive.
     let (override_captures, override_exports) =
         build_override_exports(&override_env, &restore_keys);
@@ -534,6 +509,7 @@ unset __CODEX_SNAPSHOT_ORIGINAL_ENV_SET __CODEX_SNAPSHOT_ORIGINAL_ENV \
     };
     let override_captures = join_shell_blocks([
         outer_brokered_credential_exports.clone(),
+        client_captures,
         override_captures,
         proxy_captures,
         env_captures,
@@ -541,6 +517,7 @@ unset __CODEX_SNAPSHOT_ORIGINAL_ENV_SET __CODEX_SNAPSHOT_ORIGINAL_ENV \
     let override_exports = join_shell_blocks([
         outer_brokered_credential_exports.clone(),
         replayed_startup_capture,
+        client_exports,
         override_exports,
         proxy_exports,
         runtime_path_prepend_exports,
@@ -646,33 +623,246 @@ fn build_codex_proxy_git_ssh_command_exports() -> (String, String) {
     (String::new(), String::new())
 }
 
+fn wildmatch_to_posix_case_pattern(pattern: &str) -> Option<String> {
+    if pattern.is_empty()
+        || !pattern
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'*' | b'?'))
+    {
+        return None;
+    }
+
+    let mut out = String::with_capacity(pattern.len() * 2);
+    let mut prev_star = false;
+    for ch in pattern.chars() {
+        if ch == '*' {
+            if !prev_star {
+                out.push('*');
+                prev_star = true;
+            }
+            continue;
+        }
+        prev_star = false;
+        if ch.is_ascii_alphabetic() {
+            out.push('[');
+            out.push(ch.to_ascii_uppercase());
+            out.push(ch.to_ascii_lowercase());
+            out.push(']');
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
+fn build_client_env_exports(
+    shell_type: ShellType,
+    client_env: Option<&ClientLaunchEnvironment>,
+) -> (String, String) {
+    const POSIX_IFS_NOGLOB_SAVE: &str = concat!(
+        "__CODEX_SNAPSHOT_CLIENT_IFS_SET=\"${IFS+x}\"\n",
+        "__CODEX_SNAPSHOT_CLIENT_IFS=\"${IFS-}\"\n",
+        "case $- in *f*) __CODEX_SNAPSHOT_CLIENT_NOGLOB=1 ;; *) __CODEX_SNAPSHOT_CLIENT_NOGLOB= ; set -f ;; esac\n",
+        "IFS='\n'",
+    );
+    const POSIX_IFS_NOGLOB_RESTORE: &str = concat!(
+        "if [ -n \"${__CODEX_SNAPSHOT_CLIENT_IFS_SET-}\" ]; then IFS=\"$__CODEX_SNAPSHOT_CLIENT_IFS\"; else unset IFS; fi\n",
+        "if [ -z \"${__CODEX_SNAPSHOT_CLIENT_NOGLOB-}\" ]; then set +f; fi\n",
+        "unset __CODEX_SNAPSHOT_CLIENT_IFS_SET __CODEX_SNAPSHOT_CLIENT_IFS __CODEX_SNAPSHOT_CLIENT_NOGLOB",
+    );
+    const SH_ENUM_HELPER: &str = concat!(
+        "__codex_client_enum_env() {\n",
+        "  if command -v awk >/dev/null 2>&1; then\n",
+        "    awk 'BEGIN { for (k in ENVIRON) print k }'\n",
+        "  else\n",
+        "    command -p awk 'BEGIN { for (k in ENVIRON) print k }'\n",
+        "  fi\n",
+        "}",
+    );
+
+    let Some(client_env) = client_env.filter(|env| !env.is_empty_selection()) else {
+        return (String::new(), String::new());
+    };
+
+    let (
+        eval_cmd,
+        export_cmd,
+        unset_cmd,
+        enum_prefix,
+        enum_loop_head,
+        enum_suffix,
+        use_array_keys,
+        defer_ifs,
+        enum_cleanup,
+    ) = match shell_type {
+        ShellType::Bash => (
+            "builtin eval",
+            "builtin export",
+            "builtin unset",
+            POSIX_IFS_NOGLOB_SAVE.to_string(),
+            "for __codex_k in $(builtin compgen -e); do",
+            POSIX_IFS_NOGLOB_RESTORE,
+            true,
+            true,
+            "",
+        ),
+        ShellType::Zsh => (
+            "builtin eval",
+            "builtin export",
+            "builtin unset",
+            String::new(),
+            "for __codex_k in ${(f)\"$(builtin typeset +x)\"}; do",
+            "",
+            true,
+            false,
+            "",
+        ),
+        ShellType::Sh => (
+            "eval",
+            "export",
+            "command unset",
+            format!("{SH_ENUM_HELPER}\n{POSIX_IFS_NOGLOB_SAVE}"),
+            "for __codex_k in $(__codex_client_enum_env); do",
+            POSIX_IFS_NOGLOB_RESTORE,
+            false,
+            true,
+            "unset -f __codex_client_enum_env 2>/dev/null || :\n",
+        ),
+        _ => return (String::new(), String::new()),
+    };
+
+    let mut client_arms = client_env
+        .selected_patterns()
+        .iter()
+        .filter_map(|pattern| wildmatch_to_posix_case_pattern(&pattern.to_string()))
+        .collect::<Vec<_>>();
+    if client_arms.is_empty() {
+        return (String::new(), String::new());
+    }
+    if client_arms.iter().any(|arm| arm == "*") {
+        client_arms = vec!["*".to_string()];
+    } else {
+        client_arms.sort_unstable();
+        client_arms.dedup();
+    }
+
+    let mut deny_arms = vec![
+        "__CODEX_SNAPSHOT_*".to_string(),
+        "CODEX_NETWORK_PROXY_SNAPSHOT_*".to_string(),
+        "_".to_string(),
+    ];
+    deny_arms.extend(
+        NON_INHERITABLE_ENV_VARS
+            .iter()
+            .filter_map(|var| wildmatch_to_posix_case_pattern(var)),
+    );
+    let deny_pattern = deny_arms.join("|");
+    let client_pattern = client_arms.join("|");
+
+    let match_fn = format!(
+        "__codex_snapshot_client_match() {{\n  case \"$1\" in\n    {deny_pattern}) return 1 ;;\n    {client_pattern}) return 0 ;;\n    *) return 1 ;;\n  esac\n}}"
+    );
+
+    let xtrace_suppress = "case $- in *x*) __CODEX_SNAPSHOT_CLIENT_XTRACE=1; set +x ;; *) __CODEX_SNAPSHOT_CLIENT_XTRACE= ;; esac";
+    let xtrace_restore = "if [ -n \"${__CODEX_SNAPSHOT_CLIENT_XTRACE-}\" ]; then unset __CODEX_SNAPSHOT_CLIENT_XTRACE; set -x; else unset __CODEX_SNAPSHOT_CLIENT_XTRACE; fi";
+
+    let (keys_init, keys_append) = if use_array_keys {
+        (
+            "__CODEX_SNAPSHOT_CLIENT_KEYS=()",
+            "__CODEX_SNAPSHOT_CLIENT_KEYS+=(\"$__codex_k\")",
+        )
+    } else {
+        (
+            "__CODEX_SNAPSHOT_CLIENT_KEYS=",
+            "__CODEX_SNAPSHOT_CLIENT_KEYS=\"${__CODEX_SNAPSHOT_CLIENT_KEYS}${__codex_k}\n\"",
+        )
+    };
+
+    let capture_ifs_branch = if defer_ifs {
+        format!(
+            "  if [ \"$__codex_k\" = IFS ]; then\n    if [ -n \"${{__CODEX_SNAPSHOT_CLIENT_IFS_SET-}}\" ]; then\n      __CODEX_SNAPSHOT_CLIENT_SET_IFS=1\n      __CODEX_SNAPSHOT_CLIENT_VAL_IFS=\"${{__CODEX_SNAPSHOT_CLIENT_IFS-}}\"\n      {keys_append}\n    fi\n    continue\n  fi\n"
+        )
+    } else {
+        String::new()
+    };
+
+    let capture = join_shell_blocks([
+        xtrace_suppress.to_string(),
+        match_fn,
+        enum_prefix.clone(),
+        format!(
+            "{keys_init}\n{enum_loop_head}\n  case \"$__codex_k\" in\n    \"\"|[0-9]*|*[!A-Za-z0-9_]*) continue ;;\n  esac\n  __codex_snapshot_client_match \"$__codex_k\" || continue\n{capture_ifs_branch}  {eval_cmd} \"__codex_set=\\${{${{__codex_k}}+x}}\"\n  if [ -n \"${{__codex_set-}}\" ]; then\n    {eval_cmd} \"__CODEX_SNAPSHOT_CLIENT_SET_${{__codex_k}}=1\"\n    {eval_cmd} \"__CODEX_SNAPSHOT_CLIENT_VAL_${{__codex_k}}=\\\"\\${{${{__codex_k}}-}}\\\"\"\n    {keys_append}\n  fi\ndone"
+        ),
+        enum_suffix.to_string(),
+        "unset __codex_k __codex_set".to_string(),
+        xtrace_restore.to_string(),
+    ]);
+
+    let restore_unset_ifs_init = if defer_ifs {
+        "__CODEX_SNAPSHOT_CLIENT_IFS_EXPORTED=\n"
+    } else {
+        ""
+    };
+    let restore_unset_ifs_branch = if defer_ifs {
+        "  if [ \"$__codex_k\" = IFS ]; then\n    __CODEX_SNAPSHOT_CLIENT_IFS_EXPORTED=1\n    continue\n  fi\n"
+    } else {
+        ""
+    };
+    let restore_keys_ifs_branch = if defer_ifs {
+        "  if [ \"$__codex_k\" = IFS ]; then\n    continue\n  fi\n"
+    } else {
+        ""
+    };
+    let restore_keys_body = format!(
+        "  [ -n \"$__codex_k\" ] || continue\n{restore_keys_ifs_branch}  {eval_cmd} \"__codex_cset=\\${{__CODEX_SNAPSHOT_CLIENT_SET_${{__codex_k}}-}}\"\n  if [ -n \"$__codex_cset\" ]; then\n    {eval_cmd} \"__codex_cval=\\${{__CODEX_SNAPSHOT_CLIENT_VAL_${{__codex_k}}-}}\"\n    {eval_cmd} \"__codex_cur_set=\\${{${{__codex_k}}+x}}\"\n    {eval_cmd} \"__codex_cur_val=\\${{${{__codex_k}}-}}\"\n    if [ -z \"$__codex_cur_set\" ] || [ \"$__codex_cur_val\" != \"$__codex_cval\" ]; then\n      {eval_cmd} \"{export_cmd} ${{__codex_k}}=\\\"\\$__codex_cval\\\"\"\n    else\n      {eval_cmd} \"{export_cmd} ${{__codex_k}}\"\n    fi\n  fi\n  {unset_cmd} \"__CODEX_SNAPSHOT_CLIENT_SET_${{__codex_k}}\" \"__CODEX_SNAPSHOT_CLIENT_VAL_${{__codex_k}}\" 2>/dev/null || :"
+    );
+    let restore_keys_loop = if use_array_keys {
+        format!(
+            "if [ \"${{#__CODEX_SNAPSHOT_CLIENT_KEYS[@]}}\" -gt 0 ]; then\nfor __codex_k in \"${{__CODEX_SNAPSHOT_CLIENT_KEYS[@]}}\"; do\n{restore_keys_body}\ndone\nfi"
+        )
+    } else {
+        format!(
+            "for __codex_k in ${{__CODEX_SNAPSHOT_CLIENT_KEYS-}}; do\n{restore_keys_body}\ndone"
+        )
+    };
+    let deferred_ifs_restore = if defer_ifs {
+        format!(
+            "if [ -n \"${{__CODEX_SNAPSHOT_CLIENT_SET_IFS-}}\" ]; then\n  if [ -z \"${{IFS+x}}\" ] || [ \"${{IFS-}}\" != \"${{__CODEX_SNAPSHOT_CLIENT_VAL_IFS-}}\" ]; then\n    {export_cmd} IFS=\"${{__CODEX_SNAPSHOT_CLIENT_VAL_IFS-}}\"\n  else\n    {export_cmd} IFS\n  fi\nelif [ -n \"${{__CODEX_SNAPSHOT_CLIENT_IFS_EXPORTED-}}\" ]; then\n  {unset_cmd} IFS 2>/dev/null || :\nfi\n{unset_cmd} __CODEX_SNAPSHOT_CLIENT_SET_IFS __CODEX_SNAPSHOT_CLIENT_VAL_IFS __CODEX_SNAPSHOT_CLIENT_IFS_EXPORTED 2>/dev/null || :"
+        )
+    } else {
+        String::new()
+    };
+
+    let restore = join_shell_blocks([
+        xtrace_suppress.to_string(),
+        enum_prefix,
+        format!(
+            "{restore_unset_ifs_init}{enum_loop_head}\n  case \"$__codex_k\" in\n    \"\"|[0-9]*|*[!A-Za-z0-9_]*) continue ;;\n  esac\n  __codex_snapshot_client_match \"$__codex_k\" || continue\n{restore_unset_ifs_branch}  {eval_cmd} \"__codex_cset=\\${{__CODEX_SNAPSHOT_CLIENT_SET_${{__codex_k}}-}}\"\n  if [ -z \"$__codex_cset\" ]; then\n    {unset_cmd} \"$__codex_k\" 2>/dev/null || :\n  fi\ndone"
+        ),
+        restore_keys_loop,
+        enum_suffix.to_string(),
+        deferred_ifs_restore,
+        format!(
+            "{enum_cleanup}unset -f __codex_snapshot_client_match 2>/dev/null || :\nunset __CODEX_SNAPSHOT_CLIENT_KEYS __codex_k __codex_cset __codex_cval __codex_cur_set __codex_cur_val"
+        ),
+        xtrace_restore.to_string(),
+    ]);
+
+    (capture, restore)
+}
+
 fn build_override_exports_for_keys(variable_prefix: &str, keys: &[&str]) -> (String, String) {
     if keys.is_empty() {
         return (String::new(), String::new());
     }
 
-    let captures = keys
-        .iter()
-        .enumerate()
-        .map(|(idx, key)| {
-            let set_var = format!("{variable_prefix}_SET_{idx}");
-            let value_var = format!("{variable_prefix}_{idx}");
-            format!("{set_var}=\"${{{key}+x}}\"\n{value_var}=\"${{{key}-}}\"")
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let restores = keys
-        .iter()
-        .enumerate()
-        .map(|(idx, key)| {
-            let set_var = format!("{variable_prefix}_SET_{idx}");
-            let value_var = format!("{variable_prefix}_{idx}");
-            format!(
-                "if [ -n \"${{{set_var}}}\" ]; then\n  if [ -z \"${{{key}+x}}\" ] || [ \"${{{key}-}}\" != \"${{{value_var}}}\" ]; then export {key}=\"${{{value_var}}}\"; else export {key}; fi\nelse builtin unset {key} 2>/dev/null || command unset {key}; fi\nbuiltin unset {set_var} {value_var} 2>/dev/null || command unset {set_var} {value_var}"
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let key_list = keys.join(" ");
+    let captures = format!(
+        "for __codex_k in {key_list}; do\n  eval \"{variable_prefix}_SET_${{__codex_k}}=\\\"\\${{${{__codex_k}}+x}}\\\"\"\n  eval \"{variable_prefix}_VAL_${{__codex_k}}=\\\"\\${{${{__codex_k}}-}}\\\"\"\ndone\nunset __codex_k"
+    );
+    let restores = format!(
+        "for __codex_k in {key_list}; do\n  eval \"__codex_oset=\\${{{variable_prefix}_SET_${{__codex_k}}-}}\"\n  if [ -n \"$__codex_oset\" ]; then\n    eval \"__codex_oval=\\${{{variable_prefix}_VAL_${{__codex_k}}-}}\"\n    eval \"__codex_ocur_set=\\${{${{__codex_k}}+x}}\"\n    eval \"__codex_ocur_val=\\${{${{__codex_k}}-}}\"\n    if [ -z \"$__codex_ocur_set\" ] || [ \"$__codex_ocur_val\" != \"$__codex_oval\" ]; then\n      eval \"export ${{__codex_k}}=\\\"\\$__codex_oval\\\"\"\n    else\n      eval \"export ${{__codex_k}}\"\n    fi\n  else\n    builtin unset \"$__codex_k\" 2>/dev/null || command unset \"$__codex_k\"\n  fi\n  builtin unset \"{variable_prefix}_SET_${{__codex_k}}\" \"{variable_prefix}_VAL_${{__codex_k}}\" 2>/dev/null || command unset \"{variable_prefix}_SET_${{__codex_k}}\" \"{variable_prefix}_VAL_${{__codex_k}}\"\ndone\nbuiltin unset __codex_k __codex_oset __codex_oval __codex_ocur_set __codex_ocur_val 2>/dev/null || command unset __codex_k __codex_oset __codex_oval __codex_ocur_set __codex_ocur_val"
+    );
 
     (captures, restores)
 }

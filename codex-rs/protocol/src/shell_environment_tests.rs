@@ -186,6 +186,19 @@ fn env_map(pairs: &[(&str, &str)]) -> HashMap<String, String> {
     vars(pairs).into_iter().collect()
 }
 
+fn expected_created_env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+    let mut expected = env_map(pairs);
+    #[cfg(target_os = "windows")]
+    if !expected
+        .keys()
+        .any(|key| key.eq_ignore_ascii_case("PATHEXT"))
+    {
+        expected.insert("PATHEXT".to_string(), ".COM;.EXE;.BAT;.CMD".to_string());
+    }
+    expected
+}
+
 fn client_env(patterns: &[&str], pairs: &[(&str, &str)]) -> ClientLaunchEnvironment {
     ClientLaunchEnvironment::from_pattern_strings(patterns, vars(pairs))
 }
@@ -212,6 +225,8 @@ fn empty_client_launch_environment_preserves_existing_behavior() {
             ..Default::default()
         };
         let baseline = populate_env(daemon_vars.clone(), &policy, /*thread_id*/ None);
+        let baseline_created =
+            create_env_from_vars(daemon_vars.clone(), &policy, /*thread_id*/ None);
         for candidate in [None, Some(&empty_default), Some(&empty_patterns)] {
             assert_eq!(
                 populate_env_with_client_env(
@@ -221,6 +236,15 @@ fn empty_client_launch_environment_preserves_existing_behavior() {
                     candidate,
                 ),
                 baseline
+            );
+            assert_eq!(
+                create_env_from_vars_with_client_env(
+                    daemon_vars.clone(),
+                    &policy,
+                    /*thread_id*/ None,
+                    candidate,
+                ),
+                baseline_created
             );
         }
     }
@@ -261,8 +285,8 @@ fn client_launch_environment_selection_replacement_clearing_and_isolation() {
         (
             "exact absence clears core var under Core",
             ShellEnvironmentPolicyInherit::Core,
-            vars(&[("LANG", "C.UTF-8"), ("PATH", "/usr/bin")]),
-            client_env(&["LANG"], &[]),
+            vars(&[("TMP", "/tmp"), ("PATH", "/usr/bin")]),
+            client_env(&["TMP"], &[]),
             env_map(&[("PATH", "/usr/bin")]),
         ),
         (
@@ -338,15 +362,15 @@ fn client_launch_environment_selection_replacement_clearing_and_isolation() {
     for (client, expected) in [
         (
             client_env(&["SESSION_CTX"], &[("SESSION_CTX", "client-a")]),
-            env_map(&[("SESSION_CTX", "client-a"), ("SHARED", "daemon-shared")]),
+            expected_created_env(&[("SESSION_CTX", "client-a"), ("SHARED", "daemon-shared")]),
         ),
         (
             client_env(&["SESSION_CTX"], &[("SESSION_CTX", "client-b")]),
-            env_map(&[("SESSION_CTX", "client-b"), ("SHARED", "daemon-shared")]),
+            expected_created_env(&[("SESSION_CTX", "client-b"), ("SHARED", "daemon-shared")]),
         ),
         (
             client_env(&["SESSION_CTX"], &[]),
-            env_map(&[("SHARED", "daemon-shared")]),
+            expected_created_env(&[("SHARED", "daemon-shared")]),
         ),
     ] {
         assert_eq!(
@@ -433,11 +457,17 @@ fn client_launch_environment_precedence_under_core_and_none() {
     let daemon_vars = vars(&[
         ("PATH", "/usr/bin"),
         ("HOME", "/home/daemon"),
+        ("USERPROFILE", r"C:\Users\daemon"),
         ("UNSELECTED_NON_CORE", "daemon-non-core"),
         ("EXAMPLE_CONTEXT_ID", "daemon-context"),
         ("HERDR_OLD", "daemon-herdr-old"),
         ("CLEARED_VAR", "daemon-cleared"),
     ]);
+
+    #[cfg(not(target_os = "windows"))]
+    let platform_core = [("PATH", "/usr/bin"), ("HOME", "/home/daemon")];
+    #[cfg(target_os = "windows")]
+    let platform_core = [("PATH", "/usr/bin"), ("USERPROFILE", r"C:\Users\daemon")];
 
     let cases = [
         (
@@ -456,7 +486,7 @@ fn client_launch_environment_precedence_under_core_and_none() {
                 ("EXAMPLE_CONTEXT_ID", "client-context"),
                 ("HERDR_LANE", "client-lane"),
             ][..],
-            &[("PATH", "/usr/bin"), ("HOME", "/home/daemon")][..],
+            &platform_core[..],
         ),
         (
             "applies default excludes to forwarded client vars",
@@ -473,7 +503,7 @@ fn client_launch_environment_precedence_under_core_and_none() {
                 ],
             ),
             &[("SAFE_VAR", "safe")][..],
-            &[("PATH", "/usr/bin"), ("HOME", "/home/daemon")][..],
+            &platform_core[..],
         ),
         (
             "applies custom exclude to forwarded client vars",
@@ -487,7 +517,7 @@ fn client_launch_environment_precedence_under_core_and_none() {
                 &[("HERDR_KEEP", "keep"), ("HERDR_DROP", "drop")],
             ),
             &[("HERDR_KEEP", "keep")][..],
-            &[("PATH", "/usr/bin"), ("HOME", "/home/daemon")][..],
+            &platform_core[..],
         ),
         (
             "applies include_only over core and forwarded vars",
@@ -567,20 +597,18 @@ fn client_launch_environment_precedence_under_core_and_none() {
             ("HERDR_LANE", "policy-override"),
             ("CLEARED_VAR", "policy-restored"),
         ]);
-        if policy.inherit != ShellEnvironmentPolicyInherit::None {
-            expected.insert("PATH".to_string(), "/usr/bin".to_string());
-            expected.insert("HOME".to_string(), "/home/daemon".to_string());
+        if policy.inherit == ShellEnvironmentPolicyInherit::Core {
+            expected.extend(vars(&platform_core));
         }
         if policy.inherit == ShellEnvironmentPolicyInherit::All {
-            expected.insert(
-                "UNSELECTED_NON_CORE".to_string(),
-                "daemon-non-core".to_string(),
-            );
-            expected.insert(
-                "EXAMPLE_CONTEXT_ID".to_string(),
-                "daemon-context".to_string(),
-            );
-            expected.insert("HERDR_OLD".to_string(), "daemon-herdr-old".to_string());
+            expected.extend(vars(&[
+                ("PATH", "/usr/bin"),
+                ("HOME", "/home/daemon"),
+                ("USERPROFILE", r"C:\Users\daemon"),
+                ("UNSELECTED_NON_CORE", "daemon-non-core"),
+                ("EXAMPLE_CONTEXT_ID", "daemon-context"),
+                ("HERDR_OLD", "daemon-herdr-old"),
+            ]));
         }
         assert_eq!(
             populate_env_with_client_env(

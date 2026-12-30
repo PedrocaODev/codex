@@ -23,7 +23,6 @@ use crate::codex_thread::BackgroundTerminalInfo;
 use crate::exec_env::CODEX_PERMISSION_PROFILE_ENV_VAR;
 use crate::exec_env::CODEX_THREAD_ID_ENV_VAR;
 use crate::exec_env::CODEX_VERSION_ENV_VAR;
-use crate::exec_env::create_env;
 use crate::exec_env::create_env_with_client_env;
 use crate::exec_env::inject_apply_patch_env;
 use crate::exec_env::inject_permission_profile_env;
@@ -80,6 +79,7 @@ use codex_core_plugins::PluginMetricsSidecar;
 use codex_core_plugins::strip_output_env;
 use codex_exec_server::ExecStartOptions;
 use codex_network_proxy::NetworkProxy;
+use codex_protocol::config_types::EnvironmentVariablePattern;
 use codex_protocol::config_types::ShellEnvironmentPolicy;
 use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::error::SandboxErr;
@@ -134,6 +134,64 @@ pub(super) fn apply_unified_exec_env(mut env: HashMap<String, String>) -> HashMa
     env
 }
 
+pub(super) fn build_unified_exec_launch_env_with<F>(
+    shell_environment_policy: &ShellEnvironmentPolicy,
+    turn_client_env: Option<&ClientLaunchEnvironment>,
+    uses_exec_server: bool,
+    mut build_env: F,
+) -> (HashMap<String, String>, Option<ExecServerEnvConfig>)
+where
+    F: FnMut(&ShellEnvironmentPolicy, Option<&ClientLaunchEnvironment>) -> HashMap<String, String>,
+{
+    if !uses_exec_server {
+        let env = build_env(shell_environment_policy, turn_client_env);
+        return (env, None);
+    }
+
+    let (local_policy_env, env) = if let Some(client_env) = turn_client_env {
+        let mut local_policy = shell_environment_policy.clone();
+        local_policy
+            .exclude
+            .extend(client_env.selected_patterns().iter().cloned());
+        (
+            build_env(&local_policy, /*client_env*/ None),
+            build_env(shell_environment_policy, Some(client_env)),
+        )
+    } else {
+        let local_policy_env = build_env(shell_environment_policy, /*client_env*/ None);
+        let env = local_policy_env.clone();
+        (local_policy_env, env)
+    };
+
+    (
+        env,
+        Some(ExecServerEnvConfig {
+            policy: exec_env_policy_from_shell_policy_with_client_env(
+                shell_environment_policy,
+                turn_client_env,
+            ),
+            local_policy_env,
+            preserve_path_override_with_shell_snapshot: turn_client_env
+                .is_some_and(|env| env.matches_selected("PATH")),
+        }),
+    )
+}
+
+fn build_unified_exec_launch_env(
+    shell_environment_policy: &ShellEnvironmentPolicy,
+    turn_client_env: Option<&ClientLaunchEnvironment>,
+    uses_exec_server: bool,
+) -> (HashMap<String, String>, Option<ExecServerEnvConfig>) {
+    build_unified_exec_launch_env_with(
+        shell_environment_policy,
+        turn_client_env,
+        uses_exec_server,
+        |policy, client_env| {
+            create_env_with_client_env(policy, /*thread_id*/ None, client_env)
+        },
+    )
+}
+
 pub(crate) fn exec_env_policy_from_shell_policy(
     policy: &ShellEnvironmentPolicy,
 ) -> codex_exec_server::ExecEnvPolicy {
@@ -144,19 +202,23 @@ pub(crate) fn exec_env_policy_from_shell_policy_with_client_env(
     policy: &ShellEnvironmentPolicy,
     client_env: Option<&ClientLaunchEnvironment>,
 ) -> codex_exec_server::ExecEnvPolicy {
+    let selected_patterns = client_env
+        .filter(|env| !env.is_empty_selection())
+        .map(ClientLaunchEnvironment::selected_patterns)
+        .unwrap_or(&[]);
+    exec_env_policy_from_shell_policy_with_selected_patterns(policy, selected_patterns)
+}
+
+pub(super) fn exec_env_policy_from_shell_policy_with_selected_patterns(
+    policy: &ShellEnvironmentPolicy,
+    selected_patterns: &[EnvironmentVariablePattern],
+) -> codex_exec_server::ExecEnvPolicy {
     let mut exclude = policy
         .exclude
         .iter()
         .map(std::string::ToString::to_string)
         .collect::<Vec<_>>();
-    if let Some(client_env) = client_env.filter(|env| !env.is_empty_selection()) {
-        exclude.extend(
-            client_env
-                .selected_patterns()
-                .iter()
-                .map(ToString::to_string),
-        );
-    }
+    exclude.extend(selected_patterns.iter().map(ToString::to_string));
     exclude.extend([
         CODEX_PERMISSION_PROFILE_ENV_VAR.to_string(),
         CODEX_VERSION_ENV_VAR.to_string(),
@@ -1607,24 +1669,13 @@ impl UnifiedExecProcessManager {
             .then(|| context.step_context.turn.client_launch_environment.as_ref())
             .flatten()
             .filter(|env| !env.is_empty_selection());
-        let (local_policy_env, mut env) = if let Some(client_env) = turn_client_env {
-            let mut local_policy = shell_environment_policy.clone();
-            local_policy
-                .exclude
-                .extend(client_env.selected_patterns().iter().cloned());
-            (
-                create_env(&local_policy, /*thread_id*/ None),
-                create_env_with_client_env(
-                    shell_environment_policy,
-                    /*thread_id*/ None,
-                    Some(client_env),
-                ),
-            )
-        } else {
-            let local_policy_env = create_env(shell_environment_policy, /*thread_id*/ None);
-            let env = local_policy_env.clone();
-            (local_policy_env, env)
-        };
+        let shell_snapshot = shell_snapshot_request(prepared, context);
+        let uses_exec_server = environment_is_remote || shell_snapshot.is_some();
+        let (mut env, exec_server_env_config) = build_unified_exec_launch_env(
+            shell_environment_policy,
+            turn_client_env,
+            uses_exec_server,
+        );
         #[cfg(windows)]
         env.retain(|name, _| !name.eq_ignore_ascii_case(CODEX_THREAD_ID_ENV_VAR));
         env.insert(
@@ -1640,16 +1691,6 @@ impl UnifiedExecProcessManager {
         strip_output_env(&mut env);
         let mut explicit_env_overrides = shell_environment_policy.r#set.clone();
         strip_output_env(&mut explicit_env_overrides);
-        let exec_server_env_config = ExecServerEnvConfig {
-            policy: exec_env_policy_from_shell_policy_with_client_env(
-                shell_environment_policy,
-                turn_client_env,
-            ),
-            local_policy_env,
-            preserve_path_override_with_shell_snapshot: turn_client_env
-                .is_some_and(|env| env.matches_selected("PATH")),
-        };
-        let shell_snapshot = shell_snapshot_request(prepared, context);
         let mut orchestrator = ToolOrchestrator::new();
         let mut runtime = UnifiedExecRuntime::new(self);
         let exec_approval_requirement = prepared
@@ -1659,7 +1700,7 @@ impl UnifiedExecProcessManager {
             prepared,
             reservation: &request.reservation,
             env,
-            exec_server_env_config: Some(exec_server_env_config),
+            exec_server_env_config,
             shell_snapshot,
             explicit_env_overrides,
             network: request.network.clone(),

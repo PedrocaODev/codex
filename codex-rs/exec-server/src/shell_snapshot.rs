@@ -400,6 +400,19 @@ impl ShellSnapshotCache {
     }
 }
 
+const CODEX_RUNTIME_STARTUP_ENV_VARS: &[&str] = &[
+    "CODEX_VERSION",
+    "CODEX_PERMISSION_PROFILE",
+    "CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS",
+    "CODEX_PLUGIN_METRICS_OUTPUT",
+];
+
+fn is_codex_runtime_startup_env_var(key: &str) -> bool {
+    CODEX_RUNTIME_STARTUP_ENV_VARS
+        .iter()
+        .any(|runtime_key| key.eq_ignore_ascii_case(runtime_key))
+}
+
 #[tracing::instrument(
     name = "codex.exec_server.process_capture_shell_snapshot",
     skip_all,
@@ -494,7 +507,10 @@ done
             } else {
                 env_policy.r#set.contains_key(key)
             };
-            if !is_set && exclude_patterns.iter().any(|pattern| pattern.matches(key)) {
+            if !is_set
+                && !is_codex_runtime_startup_env_var(key)
+                && exclude_patterns.iter().any(|pattern| pattern.matches(key))
+            {
                 command.env_remove(key);
             }
         }
